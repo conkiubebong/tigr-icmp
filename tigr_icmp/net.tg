@@ -1,0 +1,289 @@
+# tigr_icmp/net.tg - ping and traceroute over tigr-net sockets: the I/O adapter of the sans-IO
+# engine in tigr_icmp.engine. Native builds only (sockets do not work under `daomai run`); on
+# Linux put the one-line `tigr_net_sys.tg` that selects the Linux layer next to the program (see
+# tigr-net's README).
+#
+#     from tigr_icmp.net import ping, traceroute, open_icmp, MODE_AUTO
+#     r = ping("127.0.0.1", 4, 1000, 2000, 56, 0)
+#     print(r.stats.received, "of", r.stats.sent)
+#
+# Two kinds of socket (the `mode` of open_icmp):
+#   MODE_RAW     a raw ICMP socket: root / CAP_NET_RAW (Linux) or an administrator (Windows).
+#                It sees every ICMP message of the host, including the errors routers send, so
+#                traceroute works. A raw IPv4 socket delivers the IP header, stripped here.
+#   MODE_DGRAM   the unprivileged Linux "ping socket": no privilege (net.ipv4.ping_group_range),
+#                the kernel owns identifier and checksum. Echo replies only: a router's Time
+#                Exceeded does not reach it, so traceroute can see the final hop but no hops
+#                before it; use MODE_RAW for that.
+#   MODE_AUTO    datagram first, raw when that is refused (the order of surge-ping).
+# On Windows without privileges use tigr_icmp.winping (IcmpSendEcho).
+
+import tigr_net
+from tigr_net._buf import zeros
+from tigr_net import Resolved, PacketConn, IpAddr, SockAddr, SockOpts, Iface, NET_E_TIMEOUT, NET_E_INVAL, NET_E_UNSUPPORTED, NET_E_NOHOST, NET_E_CLOSED
+from tigr_icmp.message import PROTO_ICMP4, PROTO_ICMP6
+from tigr_icmp.ip import ipv4_header_len
+from tigr_icmp.engine import Engine, Event, Out, Tracer, Hop, PingStats, PingResult, TraceResult, EV_NONE, EV_REPLY, EV_TIMEOUT, EV_TTL_EXCEEDED, EV_UNREACHABLE
+
+MODE_AUTO: int = 0
+MODE_RAW: int = 1
+MODE_DGRAM: int = 2
+
+def _octets(ip: IpAddr) -> list[int]:
+    if ip.fam == 4:
+        return ip.octets()
+    return ip.as16()
+
+def _to_ip(o: list[int]) -> IpAddr:
+    return tigr_net.ip_from_octets(o)
+
+def _scope(ip: IpAddr) -> IpAddr:
+    """A zone given as an interface name becomes its index (the sockets take numbers only)."""
+    if ip.fam != 6 or ip.zone == "":
+        return ip
+    c: int = ord(ip.zone[0])
+    if c >= 48 and c <= 57:
+        return ip
+    f: Iface = tigr_net.interface_by_name(ip.zone)
+    if f.index == 0:
+        return ip
+    return ip.with_zone(str(f.index))
+
+class IcmpSocket:
+    """An ICMP socket with its Engine. `err` is 0 when usable, else the -code of open_icmp.
+    `raw` tells the kind. One socket serves any number of targets of its family."""
+    pc: PacketConn
+    err: int
+    fam: int
+    raw: bool
+    engine: Engine
+    cur_ttl: int
+    last_err: int
+    buf: list[u8]
+
+    def __init__(self, pc: PacketConn, fam: int, raw: bool, ident: int) -> None:
+        self.pc = pc
+        self.err = pc.err
+        self.fam = fam
+        self.raw = raw
+        proto: int = PROTO_ICMP4
+        if fam == 6:
+            proto = PROTO_ICMP6
+        self.engine = Engine(proto, ident, not raw)
+        self.cur_ttl = 0
+        self.last_err = 0
+        self.buf = zeros(65536)
+
+    def close(self) -> int:
+        return self.pc.close()
+
+    def send(self, out: Out) -> int:
+        """Send a packet from Engine.request / Tracer, setting the TTL first when it changes:
+        its length, or -code."""
+        if self.err != 0:
+            return self.err
+        if out.ttl > 0 and out.ttl != self.cur_ttl:
+            r: int = self.pc.set_ttl(out.ttl)
+            if r < 0:
+                return r
+            self.cur_ttl = out.ttl
+        b: list[u8] = []
+        i: int = 0
+        while i < len(out.data):
+            b.append(u8(out.data[i]))
+            i += 1
+        ip: IpAddr = _scope(_to_ip(out.target))
+        return self.pc.send_to(b, 0, len(b), SockAddr(ip, 0))
+
+    def receive(self, timeout_ms: int) -> Event:
+        """Wait up to timeout_ms for one datagram and return what it meant (EV_NONE for
+        another program's message, or on timeout: then `last_err` is -NET_E_TIMEOUT)."""
+        self.last_err = 0
+        if self.err != 0:
+            self.last_err = self.err
+            return Event(EV_NONE)
+        self.pc.set_read_deadline(timeout_ms)
+        n: int = self.pc.recv_from(self.buf, 0, 65535)
+        if n < 0:
+            self.last_err = n
+            return Event(EV_NONE)
+        off: int = 0
+        ttl: int = -1
+        if self.fam == 4 and self.raw:
+            hl: int = ipv4_header_len_u8(self.buf, n)
+            if hl < 0:
+                return Event(EV_NONE)
+            off = hl
+            ttl = int(self.buf[8])
+        msg: list[int] = []
+        i: int = off
+        while i < n:
+            msg.append(int(self.buf[i]))
+            i += 1
+        src: IpAddr = self.pc.from_addr.ip
+        return self.engine.on_message(msg, _octets(src), ttl, tigr_net.now_us())
+
+def ipv4_header_len_u8(b: list[u8], n: int) -> int:
+    """ipv4_header_len over the first n bytes of a socket buffer."""
+    if n < 20:
+        return -1
+    if (int(b[0]) >> 4) != 4:
+        return -1
+    ihl: int = (int(b[0]) & 15) * 4
+    if ihl < 20 or ihl > n:
+        return -1
+    return ihl
+
+def open_icmp(fam: int, mode: int, opts: SockOpts) -> IcmpSocket:
+    """Open an ICMP socket for IPv4 (fam 4) or IPv6 (fam 6). `opts` may bind a device or set a
+    mark (SockOpts). On failure the result has err < 0 (-NET_E_ACCESS without privilege)."""
+    ident: int = tigr_net.now_us() & 65535
+    network: str = "ip4:icmp"
+    if fam == 6:
+        network = "ip6:ipv6-icmp"
+    elif fam != 4:
+        return IcmpSocket(PacketConn(-1, -NET_E_INVAL), 4, False, ident)
+    if mode == MODE_RAW:
+        return IcmpSocket(tigr_net.listen_ip_opts(network, "", opts), fam, True, ident)
+    if mode == MODE_DGRAM:
+        return IcmpSocket(tigr_net.listen_icmp_dgram(fam, "", opts), fam, False, ident)
+    d: PacketConn = tigr_net.listen_icmp_dgram(fam, "", opts)
+    if d.err == 0:
+        return IcmpSocket(d, fam, False, ident)
+    return IcmpSocket(tigr_net.listen_ip_opts(network, "", opts), fam, True, ident)
+
+def ping_with(sock: IcmpSocket, ip: IpAddr, count: int, interval_ms: int, timeout_ms: int, payload_len: int, ttl: int) -> PingResult:
+    """Ping `ip` `count` times over an open socket, one request every interval_ms, each
+    waiting up to timeout_ms for its answer."""
+    res: PingResult = PingResult()
+    res.raw = sock.raw
+    if sock.err != 0:
+        res.err = sock.err
+        return res
+    target: list[int] = _octets(ip)
+    sent: int = 0
+    start: int = tigr_net.now_us()
+    while True:
+        now: int = tigr_net.now_us()
+        if sent < count and now >= start + sent * interval_ms * 1000:
+            out: Out = sock.engine.request(target, ttl, timeout_ms, now, sent, payload_len)
+            r: int = sock.send(out)
+            if r < 0:
+                sock.engine.cancel(sent)
+                res.err = r
+                break
+            res.stats.add_sent()
+            sent += 1
+            continue
+        sock.engine.expire(now)
+        if sent >= count and sock.engine.outstanding() == 0:
+            break
+        # wait for an answer until the next send or the nearest deadline
+        wait_us: int = 200000
+        if sent < count:
+            wait_us = start + sent * interval_ms * 1000 - now
+        dl: int = sock.engine.next_deadline_us()
+        if dl >= 0 and dl - now < wait_us:
+            wait_us = dl - now
+        if wait_us < 1000:
+            wait_us = 1000
+        ev2: Event = sock.receive((wait_us + 999) // 1000)
+        if ev2.kind == EV_REPLY:
+            res.stats.add_reply(ev2.rtt_us)
+            res.replies.append(ev2)
+        elif ev2.kind != EV_NONE:
+            res.others.append(ev2)
+    return res
+
+def ping_ip(ip: IpAddr, count: int, interval_ms: int, timeout_ms: int, payload_len: int, ttl: int) -> PingResult:
+    """Open a socket (MODE_AUTO), ping `ip`, close it."""
+    fam: int = 4
+    if ip.fam == 6:
+        fam = 6
+    s: IcmpSocket = open_icmp(fam, MODE_AUTO, SockOpts())
+    r: PingResult = ping_with(s, ip, count, interval_ms, timeout_ms, payload_len, ttl)
+    if s.err == 0:
+        s.close()
+    return r
+
+def ping(host: str, count: int, interval_ms: int, timeout_ms: int, payload_len: int, ttl: int) -> PingResult:
+    """ping_ip of a host name or address text; the first address is used. A resolver error is
+    returned in `err` (ping the addresses of tigr-dns yourself with ping_ip)."""
+    rs: Resolved = tigr_net.resolve(host)
+    if rs.err < 0 or len(rs.ips) == 0:
+        r: PingResult = PingResult()
+        r.err = rs.err
+        return r
+    return ping_ip(rs.ips[0], count, interval_ms, timeout_ms, payload_len, ttl)
+
+def traceroute_with(sock: IcmpSocket, ip: IpAddr, max_hops: int, per_hop: int, timeout_ms: int, payload_len: int) -> TraceResult:
+    """Traceroute with echo probes over an open socket. Needs a raw socket to see the routers'
+    Time Exceeded messages; over a datagram socket only the final answer is seen."""
+    res: TraceResult = TraceResult()
+    res.raw = sock.raw
+    if sock.err != 0:
+        res.err = sock.err
+        return res
+    t: Tracer = Tracer(sock.engine, _octets(ip), 1, max_hops, per_hop, timeout_ms, payload_len)
+    outs: list[Out] = t.begin(tigr_net.now_us())
+    while True:
+        i: int = 0
+        while i < len(outs):
+            r: int = sock.send(outs[i])
+            if r < 0:
+                res.err = r
+                return res
+            i += 1
+        outs = []
+        while not t.hop_done():
+            now: int = tigr_net.now_us()
+            for ev in sock.engine.expire(now):
+                t.feed(ev)
+            if t.hop_done():
+                break
+            wait_us: int = sock.engine.next_deadline_us() - now
+            if wait_us < 1000:
+                wait_us = 1000
+            t.feed(sock.receive((wait_us + 999) // 1000))
+        outs = t.advance(tigr_net.now_us())
+        if t.finished:
+            break
+    res.hops = t.hops
+    res.reached = t.reached
+    res.unreachable_code = t.unreachable_code
+    return res
+
+def traceroute_ip(ip: IpAddr, max_hops: int, per_hop: int, timeout_ms: int, payload_len: int) -> TraceResult:
+    """Open a raw socket (traceroute cannot work without one), trace, close."""
+    fam: int = 4
+    if ip.fam == 6:
+        fam = 6
+    s: IcmpSocket = open_icmp(fam, MODE_RAW, SockOpts())
+    r: TraceResult = traceroute_with(s, ip, max_hops, per_hop, timeout_ms, payload_len)
+    if s.err == 0:
+        s.close()
+    return r
+
+def traceroute(host: str, max_hops: int, per_hop: int, timeout_ms: int, payload_len: int) -> TraceResult:
+    rs: Resolved = tigr_net.resolve(host)
+    if rs.err < 0 or len(rs.ips) == 0:
+        r: TraceResult = TraceResult()
+        r.err = rs.err
+        return r
+    return traceroute_ip(rs.ips[0], max_hops, per_hop, timeout_ms, payload_len)
+
+def format_addr(o: list[int]) -> str:
+    """Text of a responder address in octets ("" for none)."""
+    if len(o) == 0:
+        return ""
+    return _to_ip(o).text()
+
+def format_rtt(us: int) -> str:
+    """"1.234 ms" from microseconds."""
+    if us < 0:
+        return "*"
+    frac: int = us % 1000
+    f: str = str(frac)
+    while len(f) < 3:
+        f = "0" + f
+    return str(us // 1000) + "." + f + " ms"

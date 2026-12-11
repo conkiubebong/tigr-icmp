@@ -1,0 +1,36 @@
+# Unprivileged ping and traceroute on Windows through IcmpSendEcho / Icmp6SendEcho2, to the
+# loopback addresses only (nothing leaves the machine).
+#   daomai build tests\test_winping.tg --path . --path <tigr-net> -o test_winping.exe
+from testkit import check, check_eq, check_str, finish
+import tigr_net
+from tigr_net import parse_ip
+from tigr_icmp.winping import win_ping_ip, win_traceroute_ip, win_echo, WinReply, win_ping
+from tigr_icmp.engine import PingResult, TraceResult, EV_REPLY, EV_TIMEOUT, EV_UNREACHABLE
+
+r: PingResult = win_ping_ip(parse_ip("127.0.0.1"), 3, 50, 1000, 32, 0)
+check_eq(r.err, 0, "ping 127.0.0.1")
+check_eq(r.stats.sent, 3, "sent")
+check_eq(r.stats.received, 3, "received")
+check_eq(len(r.replies), 3, "three replies")
+check_eq(r.replies[0].kind, EV_REPLY, "reply kind")
+check_eq(r.replies[0].ip_ttl, 128, "loopback reply TTL")
+check_str(tigr_net.ip_from_octets(r.replies[0].from_addr).text(), "127.0.0.1", "from 127.0.0.1")
+check(r.stats.avg_us() >= 0, "average")
+r6: PingResult = win_ping_ip(parse_ip("::1"), 2, 50, 1000, 32, 0)
+check_eq(r6.err, 0, "ping ::1")
+check_eq(r6.stats.received, 2, "ipv6 received")
+check_str(tigr_net.ip_from_octets(r6.replies[0].from_addr).text(), "::1", "from ::1")
+big: PingResult = win_ping_ip(parse_ip("127.0.0.1"), 1, 50, 1000, 1400, 0)
+check_eq(big.stats.received, 1, "a 1400 byte payload")
+check_eq(big.replies[0].seq, 0, "sequence")
+t: TraceResult = win_traceroute_ip(parse_ip("127.0.0.1"), 5, 2, 1000, 32)
+check_eq(t.err, 0, "traceroute 127.0.0.1")
+check(t.reached, "reached")
+check_eq(len(t.hops), 1, "loopback is one hop")
+check_eq(t.hops[0].kinds[0], EV_REPLY, "answered")
+check_eq(len(t.hops[0].addrs), 2, "two probes")
+rl: PingResult = win_ping("localhost", 1, 50, 1000, 16, 0)
+check_eq(rl.stats.received, 1, "ping localhost")
+bad: WinReply = win_echo(parse_ip("127.0.0.1"), 1, 500, 100000)
+check(bad.err < 0, "an oversized payload is refused")
+finish("test_winping")

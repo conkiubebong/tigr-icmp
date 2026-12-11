@@ -1,0 +1,467 @@
+# tigr_icmp/engine.tg - the sans-IO ping and traceroute engine.
+#
+# `Engine` builds echo requests and decides what every received ICMP message means: it keeps the
+# outstanding probes (target, identifier, sequence, deadline) and matches replies and errors
+# against them, the way surge-ping keys its replies by (address, identifier, sequence), and
+# reads the original datagram quoted by Time Exceeded / Destination Unreachable / Packet Too Big
+# to find the probe that caused an error (what traceroute needs). One Engine serves any number
+# of targets over one shared raw socket. `Tracer` builds the hop by hop traceroute on top.
+#
+# No socket, no clock: time is a parameter in microseconds (`now_us`), bytes are `list[int]`.
+# tigr_icmp.net drives these over tigr-net sockets.
+
+from tigr_icmp.message import Message, Parsed, PROTO_ICMP4, PROTO_ICMP6, ICMP4_ECHO, ICMP6_ECHO_REQUEST, BODY_ECHO, BODY_TIME_EXCEEDED, BODY_DEST_UNREACH, BODY_PACKET_TOO_BIG, BODY_PARAM_PROBLEM, echo_request, marshal, parse_message
+from tigr_icmp.ip import Quoted, parse_quoted, same_addr
+
+EV_NONE: int = 0                # not for us (another program's message, a late duplicate ...)
+EV_REPLY: int = 1               # echo reply from the target
+EV_TTL_EXCEEDED: int = 2        # a router dropped the probe: `from_addr` is that hop
+EV_UNREACHABLE: int = 3         # destination unreachable: `code`
+EV_TOO_BIG: int = 4             # ICMPv6 packet too big: `value` is the next hop MTU
+EV_PARAM_PROBLEM: int = 5       # parameter problem: `value` is the pointer
+EV_TIMEOUT: int = 6             # the deadline passed with no answer
+
+class Probe:
+    """One outstanding echo request."""
+    token: int
+    target: list[int]
+    ident: int
+    seq: int
+    ttl: int
+    sent_us: int
+    deadline_us: int
+
+    def __init__(self, token: int, target: list[int], ident: int, seq: int, ttl: int, sent_us: int, deadline_us: int) -> None:
+        self.token = token
+        self.target = target
+        self.ident = ident
+        self.seq = seq
+        self.ttl = ttl
+        self.sent_us = sent_us
+        self.deadline_us = deadline_us
+
+class Event:
+    """What a received message or a deadline meant. `kind` is EV_*; `token` the caller's cookie
+    of the probe; `from_addr` the octets of the responder (the target, or a router);
+    `rtt_us` the time since the probe was sent; `code` the ICMP code; `value` a type specific
+    number (MTU, pointer); `ip_ttl` the TTL of the received packet (-1 when unknown); `size`
+    the length of the ICMP message; `seq` and `target` those of the probe."""
+    kind: int
+    token: int
+    from_addr: list[int]
+    rtt_us: int
+    code: int
+    value: int
+    ip_ttl: int
+    size: int
+    seq: int
+    target: list[int]
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.token = 0
+        self.from_addr = []
+        self.rtt_us = 0
+        self.code = 0
+        self.value = 0
+        self.ip_ttl = -1
+        self.size = 0
+        self.seq = 0
+        self.target = []
+
+class Out:
+    """A packet to send: the ICMP message `data`, to `target`, with IP TTL / hop limit `ttl`
+    (0: leave the socket's default)."""
+    target: list[int]
+    ttl: int
+    data: list[int]
+    token: int
+
+    def __init__(self, target: list[int], ttl: int, data: list[int], token: int) -> None:
+        self.target = target
+        self.ttl = ttl
+        self.data = data
+        self.token = token
+
+class Engine:
+    """Echo probes over one socket. `proto` is PROTO_ICMP4 or PROTO_ICMP6, `ident` the 16 bit
+    identifier this engine puts in every request. With `kernel_ident` (an unprivileged ICMP
+    datagram socket) the kernel rewrites the identifier, so replies are matched by target and
+    sequence only."""
+    proto: int
+    ident: int
+    kernel_ident: bool
+    next_seq: int
+    probes: list[Probe]
+
+    def __init__(self, proto: int, ident: int, kernel_ident: bool) -> None:
+        self.proto = proto
+        self.ident = ident & 65535
+        self.kernel_ident = kernel_ident
+        self.next_seq = 0
+        self.probes = []
+
+    def outstanding(self) -> int:
+        return len(self.probes)
+
+    def request(self, target: list[int], ttl: int, timeout_ms: int, now_us: int, token: int, payload_len: int) -> Out:
+        """Build the next echo request to `target` and remember it as outstanding until a
+        matching message arrives or `timeout_ms` passes. The payload is `payload_len` bytes
+        counting up from 0 (like iputils ping, `0x08..` onward is not needed)."""
+        seq: int = self.next_seq & 65535
+        self.next_seq += 1
+        payload: list[int] = []
+        i: int = 0
+        while i < payload_len:
+            payload.append(i & 255)
+            i += 1
+        m: Message = echo_request(self.proto, self.ident, seq, payload)
+        wire: list[int] = marshal(m, []).data
+        self.probes.append(Probe(token, target, self.ident, seq, ttl, now_us, now_us + timeout_ms * 1000))
+        return Out(target, ttl, wire, token)
+
+    def _find(self, target: list[int], ident: int, seq: int) -> int:
+        i: int = 0
+        while i < len(self.probes):
+            p: Probe = self.probes[i]
+            if p.seq == seq and (self.kernel_ident or p.ident == ident) and same_addr(p.target, target):
+                return i
+            i += 1
+        return -1
+
+    def _take(self, i: int) -> Probe:
+        p: Probe = self.probes[i]
+        last: int = len(self.probes) - 1
+        self.probes[i] = self.probes[last]
+        self.probes.pop()
+        return p
+
+    def on_message(self, msg: list[int], from_addr: list[int], ip_ttl: int, now_us: int) -> Event:
+        """Interpret one received ICMP message (the IP header already removed) that came from
+        `from_addr`. EV_NONE unless it answers an outstanding probe."""
+        r: Parsed = parse_message(self.proto, msg)
+        if r.err != "":
+            return Event(EV_NONE)
+        m: Message = r.msg
+        if m.is_echo_reply():
+            idx: int = self._find(from_addr, m.id, m.seq)
+            if idx < 0:
+                return Event(EV_NONE)
+            p: Probe = self._take(idx)
+            ev: Event = Event(EV_REPLY)
+            ev.token = p.token
+            ev.from_addr = from_addr
+            ev.rtt_us = now_us - p.sent_us
+            ev.ip_ttl = ip_ttl
+            ev.size = len(msg)
+            ev.seq = p.seq
+            ev.target = p.target
+            return ev
+        kind: int = EV_NONE
+        if m.body == BODY_TIME_EXCEEDED:
+            kind = EV_TTL_EXCEEDED
+        elif m.body == BODY_DEST_UNREACH:
+            kind = EV_UNREACHABLE
+        elif m.body == BODY_PACKET_TOO_BIG:
+            kind = EV_TOO_BIG
+        elif m.body == BODY_PARAM_PROBLEM:
+            kind = EV_PARAM_PROBLEM
+        if kind == EV_NONE:
+            return Event(EV_NONE)
+        q: Quoted = parse_quoted(m.data)
+        if not q.ok:
+            return Event(EV_NONE)
+        want_proto: int = 1
+        want_type: int = ICMP4_ECHO
+        if self.proto == PROTO_ICMP6:
+            want_proto = 58
+            want_type = ICMP6_ECHO_REQUEST
+        if q.proto != want_proto or len(m.data) < q.off + 8 or m.data[q.off] != want_type:
+            return Event(EV_NONE)
+        qid: int = (m.data[q.off + 4] << 8) | m.data[q.off + 5]
+        qseq: int = (m.data[q.off + 6] << 8) | m.data[q.off + 7]
+        idx2: int = self._find(q.dst, qid, qseq)
+        if idx2 < 0:
+            return Event(EV_NONE)
+        p2: Probe = self._take(idx2)
+        e2: Event = Event(kind)
+        e2.token = p2.token
+        e2.from_addr = from_addr
+        e2.rtt_us = now_us - p2.sent_us
+        e2.code = m.code
+        if kind == EV_TOO_BIG:
+            e2.value = m.mtu
+        elif kind == EV_PARAM_PROBLEM:
+            e2.value = m.pointer
+        e2.ip_ttl = ip_ttl
+        e2.size = len(msg)
+        e2.seq = p2.seq
+        e2.target = p2.target
+        return e2
+
+    def expire(self, now_us: int) -> list[Event]:
+        """The EV_TIMEOUT events of every probe whose deadline has passed (they are removed)."""
+        out: list[Event] = []
+        i: int = 0
+        while i < len(self.probes):
+            p: Probe = self.probes[i]
+            if p.deadline_us <= now_us:
+                ev: Event = Event(EV_TIMEOUT)
+                ev.token = p.token
+                ev.target = p.target
+                ev.seq = p.seq
+                ev.rtt_us = now_us - p.sent_us
+                out.append(ev)
+                self._take(i)
+            else:
+                i += 1
+        return out
+
+    def next_deadline_us(self) -> int:
+        """The earliest deadline of an outstanding probe, -1 when there is none."""
+        best: int = -1
+        i: int = 0
+        while i < len(self.probes):
+            d: int = self.probes[i].deadline_us
+            if best < 0 or d < best:
+                best = d
+            i += 1
+        return best
+
+    def cancel(self, token: int) -> None:
+        """Forget the probes of a token (their late answers become EV_NONE)."""
+        i: int = 0
+        while i < len(self.probes):
+            if self.probes[i].token == token:
+                self._take(i)
+            else:
+                i += 1
+
+# ------------------------------------------------------------------ traceroute ---
+
+class Hop:
+    """One hop of a traceroute: `ttl`, and for every probe the responder (`addrs[i]` octets,
+    empty after a timeout), the round trip in microseconds (-1 after a timeout) and the kind
+    (EV_*) and ICMP code of the answer."""
+    ttl: int
+    addrs: list[list[int]]
+    rtts_us: list[int]
+    kinds: list[int]
+    codes: list[int]
+
+    def __init__(self, ttl: int) -> None:
+        self.ttl = ttl
+        self.addrs = []
+        self.rtts_us = []
+        self.kinds = []
+        self.codes = []
+
+class Tracer:
+    """Hop by hop traceroute with echo probes (what `traceroute -I` does): `per_hop` probes
+    with TTL 1, then TTL 2, ... until the target answers, a router reports the destination
+    unreachable, or `max_ttl` is reached. Drive it with an Engine:
+
+        t = Tracer(engine, target, 1, 30, 3, 1000, 56)
+        out = t.begin(now_us)               # packets of the first hop
+        ...send them with out[i].ttl; for each received message call engine.on_message(...)
+        and t.feed(event); for each engine.expire(now) event call t.feed(event)...
+        out = t.advance(now_us)             # when t.hop_done(): records the hop, packets of the next
+        ... until t.finished"""
+    engine: Engine
+    target: list[int]
+    ttl: int
+    max_ttl: int
+    per_hop: int
+    timeout_ms: int
+    payload_len: int
+    hops: list[Hop]
+    cur: Hop
+    pending: int
+    finished: bool
+    reached: bool
+    unreachable_code: int
+
+    def __init__(self, engine: Engine, target: list[int], first_ttl: int, max_ttl: int, per_hop: int, timeout_ms: int, payload_len: int) -> None:
+        self.engine = engine
+        self.target = target
+        self.ttl = first_ttl
+        self.max_ttl = max_ttl
+        self.per_hop = per_hop
+        self.timeout_ms = timeout_ms
+        self.payload_len = payload_len
+        self.hops = []
+        self.cur = Hop(first_ttl)
+        self.pending = 0
+        self.finished = False
+        self.reached = False
+        self.unreachable_code = -1
+
+    def _send_hop(self, now_us: int) -> list[Out]:
+        out: list[Out] = []
+        self.cur = Hop(self.ttl)
+        k: int = 0
+        while k < self.per_hop:
+            self.cur.addrs.append([])
+            self.cur.rtts_us.append(-1)
+            self.cur.kinds.append(EV_TIMEOUT)
+            self.cur.codes.append(0)
+            out.append(self.engine.request(self.target, self.ttl, self.timeout_ms, now_us, self.ttl * 1000 + k, self.payload_len))
+            k += 1
+        self.pending = self.per_hop
+        return out
+
+    def begin(self, now_us: int) -> list[Out]:
+        """The probes of the first hop."""
+        return self._send_hop(now_us)
+
+    def feed(self, ev: Event) -> None:
+        """Record an engine event that belongs to this trace (others are ignored)."""
+        if ev.kind == EV_NONE:
+            return
+        if ev.token // 1000 != self.ttl or self.pending <= 0:
+            return
+        k: int = ev.token % 1000
+        if k >= len(self.cur.addrs) or self.cur.kinds[k] != EV_TIMEOUT or self.cur.rtts_us[k] >= 0:
+            return
+        if ev.kind != EV_TIMEOUT:
+            self.cur.addrs[k] = ev.from_addr
+            self.cur.rtts_us[k] = ev.rtt_us
+            self.cur.kinds[k] = ev.kind
+            self.cur.codes[k] = ev.code
+        self.pending -= 1
+
+    def hop_done(self) -> bool:
+        return self.pending <= 0 and not self.finished
+
+    def advance(self, now_us: int) -> list[Out]:
+        """Close the current hop (call when hop_done()) and return the probes of the next one;
+        empty and `finished` set when the trace is over."""
+        self.hops.append(self.cur)
+        k: int = 0
+        while k < len(self.cur.kinds):
+            kd: int = self.cur.kinds[k]
+            if kd == EV_REPLY:
+                self.reached = True
+            elif kd == EV_UNREACHABLE:
+                self.unreachable_code = self.cur.codes[k]
+                self.reached = True
+            elif kd == EV_TOO_BIG or kd == EV_PARAM_PROBLEM:
+                self.reached = True
+            k += 1
+        if self.reached or self.ttl >= self.max_ttl:
+            self.finished = True
+            self.pending = 0
+            return []
+        self.ttl += 1
+        return self._send_hop(now_us)
+
+# ------------------------------------------------------------------ statistics ---
+
+def isqrt(n: int) -> int:
+    """The integer square root (floor) of n >= 0."""
+    if n < 2:
+        return n
+    x: int = n
+    y: int = (x + 1) // 2
+    while y < x:
+        x = y
+        y = (x + n // x) // 2
+    return x
+
+class PingStats:
+    """Round trip statistics of a ping run, all times in microseconds (like iputils ping:
+    min / avg / max / mdev, where mdev is the standard deviation)."""
+    sent: int
+    received: int
+    rtts_us: list[int]
+
+    def __init__(self) -> None:
+        self.sent = 0
+        self.received = 0
+        self.rtts_us = []
+
+    def add_sent(self) -> None:
+        self.sent += 1
+
+    def add_reply(self, rtt_us: int) -> None:
+        self.received += 1
+        self.rtts_us.append(rtt_us)
+
+    def loss_percent(self) -> int:
+        if self.sent == 0:
+            return 0
+        return ((self.sent - self.received) * 100) // self.sent
+
+    def min_us(self) -> int:
+        best: int = -1
+        i: int = 0
+        while i < len(self.rtts_us):
+            if best < 0 or self.rtts_us[i] < best:
+                best = self.rtts_us[i]
+            i += 1
+        return best
+
+    def max_us(self) -> int:
+        best: int = -1
+        i: int = 0
+        while i < len(self.rtts_us):
+            if self.rtts_us[i] > best:
+                best = self.rtts_us[i]
+            i += 1
+        return best
+
+    def avg_us(self) -> int:
+        if len(self.rtts_us) == 0:
+            return -1
+        s: int = 0
+        i: int = 0
+        while i < len(self.rtts_us):
+            s += self.rtts_us[i]
+            i += 1
+        return s // len(self.rtts_us)
+
+    def mdev_us(self) -> int:
+        n: int = len(self.rtts_us)
+        if n == 0:
+            return -1
+        mean: int = self.avg_us()
+        acc: int = 0
+        i: int = 0
+        while i < n:
+            d: int = self.rtts_us[i] - mean
+            acc += d * d
+            i += 1
+        return isqrt(acc // n)
+
+class PingResult:
+    """The outcome of ping(): `err` (< 0 when no socket could be opened or a send failed),
+    `stats`, the answers (`replies`: EV_REPLY events with their round trip, `others`:
+    unreachable / TTL exceeded events that answered a probe) and `raw` (the socket kind)."""
+    err: int
+    stats: PingStats
+    replies: list[Event]
+    others: list[Event]
+    raw: bool
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.stats = PingStats()
+        self.replies = []
+        self.others = []
+        self.raw = False
+
+class TraceResult:
+    """The outcome of traceroute(): `err`, the `hops`, whether the target (or a router
+    reporting it unreachable) was `reached`, `unreachable_code` (-1 when the target answered)."""
+    err: int
+    hops: list[Hop]
+    reached: bool
+    unreachable_code: int
+    raw: bool
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.hops = []
+        self.reached = False
+        self.unreachable_code = -1
+        self.raw = False

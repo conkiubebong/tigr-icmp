@@ -1,0 +1,284 @@
+# tigr_icmp/winping.tg - ping and traceroute on Windows without any privilege, through the
+# system's ICMP helper API (iphlpapi: IcmpSendEcho for IPv4, Icmp6SendEcho2 for IPv6). Raw
+# sockets need an administrator on Windows; this does not. The calls block until the answer
+# arrives or the timeout passes. Round trips have the resolution of the API (milliseconds,
+# reported in microseconds as multiples of 1000), and the TTL of a reply is reported.
+#
+#     from tigr_icmp.winping import win_ping, win_traceroute
+#     r = win_ping("127.0.0.1", 4, 1000, 2000, 32, 0)
+#
+# Windows only: it calls iphlpapi.dll. Results use the types of tigr_icmp.engine.
+
+import mem
+import tigr_net
+from tigr_net import Resolved, IpAddr, NET_E_INVAL
+from tigr_icmp.engine import Event, Hop, PingStats, PingResult, TraceResult, EV_NONE, EV_REPLY, EV_TTL_EXCEEDED, EV_UNREACHABLE, EV_TOO_BIG, EV_TIMEOUT, EV_PARAM_PROBLEM
+
+@extern("C", dll="iphlpapi.dll", name="IcmpCreateFile")
+def _IcmpCreateFile() -> int:
+    pass
+
+@extern("C", dll="iphlpapi.dll", name="Icmp6CreateFile")
+def _Icmp6CreateFile() -> int:
+    pass
+
+@extern("C", dll="iphlpapi.dll", name="IcmpCloseHandle")
+def _IcmpCloseHandle(h: int) -> i32:
+    pass
+
+@extern("C", dll="iphlpapi.dll", name="IcmpSendEcho")
+def _IcmpSendEcho(h: int, dest: u32, data: int, size: u16, opts: int, reply: int, reply_size: u32, timeout: u32) -> u32:
+    pass
+
+@extern("C", dll="iphlpapi.dll", name="Icmp6SendEcho2")
+def _Icmp6SendEcho2(h: int, event: int, apc: int, apc_ctx: int, src: int, dst: int, data: int, size: u16, opts: int, reply: int, reply_size: u32, timeout: u32) -> u32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="WSAStartup")
+def _WSAStartup(version: u16, data: int) -> i32:
+    pass
+
+# status codes of IP_STATUS
+_ST_OK: int = 0
+_ST_TOO_BIG: int = 11009
+_ST_NET_UNREACH: int = 11002
+_ST_HOST_UNREACH: int = 11003
+_ST_PROTO_UNREACH: int = 11004
+_ST_PORT_UNREACH: int = 11005
+_ST_TIMED_OUT: int = 11010
+_ST_BAD_ROUTE: int = 11012
+_ST_TTL_TRANSIT: int = 11013
+_ST_TTL_REASSEM: int = 11014
+_ST_PARAM: int = 11015
+_ST_DEST_PROHIBITED: int = 11019
+
+_REPLY: int = 4096
+
+class WinReply:
+    """The outcome of one echo: `kind` is EV_REPLY, EV_TTL_EXCEEDED, EV_UNREACHABLE, EV_TOO_BIG,
+    EV_PARAM_PROBLEM, EV_TIMEOUT, or EV_NONE with `err` < 0 when the call itself failed.
+    `from_addr` is the responder (octets), `rtt_us` the round trip, `status` the Windows
+    IP_STATUS, `ip_ttl` the TTL of the reply (-1 when none came)."""
+    kind: int
+    err: int
+    from_addr: list[int]
+    rtt_us: int
+    status: int
+    ip_ttl: int
+    code: int
+
+    def __init__(self) -> None:
+        self.kind = EV_NONE
+        self.err = 0
+        self.from_addr = []
+        self.rtt_us = 0
+        self.status = 0
+        self.ip_ttl = -1
+        self.code = 0
+
+def _kind_of(status: int) -> int:
+    if status == _ST_OK:
+        return EV_REPLY
+    if status == _ST_TTL_TRANSIT or status == _ST_TTL_REASSEM:
+        return EV_TTL_EXCEEDED
+    if status == _ST_TOO_BIG:
+        return EV_TOO_BIG
+    if status == _ST_PARAM:
+        return EV_PARAM_PROBLEM
+    if status == _ST_NET_UNREACH or status == _ST_HOST_UNREACH or status == _ST_PROTO_UNREACH or status == _ST_PORT_UNREACH or status == _ST_DEST_PROHIBITED or status == _ST_BAD_ROUTE:
+        return EV_UNREACHABLE
+    if status == _ST_TIMED_OUT:
+        return EV_TIMEOUT
+    return EV_NONE
+
+def _code_of(status: int) -> int:
+    if status == _ST_NET_UNREACH:
+        return 0
+    if status == _ST_HOST_UNREACH:
+        return 1
+    if status == _ST_PROTO_UNREACH:
+        return 2
+    if status == _ST_PORT_UNREACH:
+        return 3
+    if status == _ST_DEST_PROHIBITED:
+        return 13
+    return 0
+
+def win_echo(ip: IpAddr, ttl: int, timeout_ms: int, payload_len: int) -> WinReply:
+    """Send one echo request and wait for the answer. A `ttl` of 0 uses the default (128)."""
+    res: WinReply = WinReply()
+    _WSAStartup(u16(514), mem.alloc(512))
+    if payload_len < 0 or payload_len > 65000:
+        res.err = -NET_E_INVAL
+        return res
+    t: int = ttl
+    if t <= 0:
+        t = 128
+    data: int = mem.alloc(payload_len + 1)
+    i: int = 0
+    while i < payload_len:
+        mem.write_u8(data + i, i & 255)
+        i += 1
+    opts: int = mem.alloc(16)
+    mem.write_u8(opts, t)
+    mem.write_u8(opts + 1, 0)
+    mem.write_u8(opts + 2, 0)
+    mem.write_u8(opts + 3, 0)
+    mem.write_u64(opts + 8, 0)
+    rsize: int = _REPLY + payload_len
+    reply: int = mem.alloc(rsize)
+    n: int = 0
+    h: int = 0
+    if ip.fam == 4:
+        h = _IcmpCreateFile()
+        if h == -1 or h == 0:
+            res.err = -1
+        else:
+            o: list[int] = ip.octets()
+            dest: int = o[0] | (o[1] << 8) | (o[2] << 16) | (o[3] << 24)
+            n = int(_IcmpSendEcho(h, u32(dest), data, u16(payload_len), opts, reply, u32(rsize), u32(timeout_ms)))
+            if n > 0:
+                res.status = mem.read_u32(reply + 4)
+                res.rtt_us = mem.read_u32(reply + 8) * 1000
+                a: int = mem.read_u32(reply)
+                res.from_addr = [a & 255, (a >> 8) & 255, (a >> 16) & 255, (a >> 24) & 255]
+                res.ip_ttl = mem.read_u8(reply + 24)
+    else:
+        h = _Icmp6CreateFile()
+        if h == -1 or h == 0:
+            res.err = -1
+        else:
+            o6: list[int] = ip.as16()
+            src: int = mem.alloc(28)
+            dst: int = mem.alloc(28)
+            k: int = 0
+            while k < 28:
+                mem.write_u8(src + k, 0)
+                mem.write_u8(dst + k, 0)
+                k += 1
+            mem.write_u16(src, 23)
+            mem.write_u16(dst, 23)
+            k = 0
+            while k < 16:
+                mem.write_u8(dst + 8 + k, o6[k])
+                k += 1
+            scope: int = 0
+            if ip.zone != "":
+                c: int = ord(ip.zone[0])
+                if c >= 48 and c <= 57:
+                    scope = int(ip.zone)
+                else:
+                    scope = tigr_net.interface_by_name(ip.zone).index
+            mem.write_u32(dst + 24, scope)
+            n = int(_Icmp6SendEcho2(h, 0, 0, 0, src, dst, data, u16(payload_len), opts, reply, u32(rsize), u32(timeout_ms)))
+            if n > 0:
+                res.status = mem.read_u32(reply + 26)
+                res.rtt_us = mem.read_u32(reply + 30) * 1000
+                a6: list[int] = []
+                k = 0
+                while k < 8:
+                    w: int = mem.read_u16(reply + 6 + 2 * k)
+                    a6.append(w & 255)
+                    a6.append((w >> 8) & 255)
+                    k += 1
+                res.from_addr = a6
+            mem.free(src)
+            mem.free(dst)
+    if res.err == 0:
+        if n == 0:
+            res.kind = EV_TIMEOUT
+            res.status = _ST_TIMED_OUT
+        else:
+            res.kind = _kind_of(res.status)
+            res.code = _code_of(res.status)
+    if h != 0 and h != -1:
+        _IcmpCloseHandle(h)
+    mem.free(data)
+    mem.free(opts)
+    mem.free(reply)
+    return res
+
+def win_ping_ip(ip: IpAddr, count: int, interval_ms: int, timeout_ms: int, payload_len: int, ttl: int) -> PingResult:
+    """Ping `ip` `count` times, one request every interval_ms (the call waits between
+    requests). The replies are EV_REPLY events with the round trip and TTL."""
+    res: PingResult = PingResult()
+    res.raw = False
+    i: int = 0
+    while i < count:
+        t0: int = tigr_net.now_ms()
+        r: WinReply = win_echo(ip, ttl, timeout_ms, payload_len)
+        if r.err < 0:
+            res.err = r.err
+            return res
+        res.stats.add_sent()
+        if r.kind == EV_REPLY:
+            ev: Event = Event(EV_REPLY)
+            ev.token = i
+            ev.from_addr = r.from_addr
+            ev.rtt_us = r.rtt_us
+            ev.ip_ttl = r.ip_ttl
+            ev.seq = i
+            res.stats.add_reply(r.rtt_us)
+            res.replies.append(ev)
+        elif r.kind != EV_TIMEOUT and r.kind != EV_NONE:
+            ev2: Event = Event(r.kind)
+            ev2.token = i
+            ev2.from_addr = r.from_addr
+            ev2.rtt_us = r.rtt_us
+            ev2.code = r.code
+            ev2.seq = i
+            res.others.append(ev2)
+        i += 1
+        if i < count:
+            left: int = interval_ms - (tigr_net.now_ms() - t0)
+            if left > 0:
+                tigr_net.sleep_ms(left)
+    return res
+
+def win_ping(host: str, count: int, interval_ms: int, timeout_ms: int, payload_len: int, ttl: int) -> PingResult:
+    """win_ping_ip of a host name or address text."""
+    rs: Resolved = tigr_net.resolve(host)
+    if rs.err < 0 or len(rs.ips) == 0:
+        r: PingResult = PingResult()
+        r.err = rs.err
+        return r
+    return win_ping_ip(rs.ips[0], count, interval_ms, timeout_ms, payload_len, ttl)
+
+def win_traceroute_ip(ip: IpAddr, max_hops: int, per_hop: int, timeout_ms: int, payload_len: int) -> TraceResult:
+    """Traceroute with echo requests of rising TTL: the routers' Time Exceeded answers come back
+    through the API (IP_TTL_EXPIRED_TRANSIT), so no privilege is needed."""
+    res: TraceResult = TraceResult()
+    res.raw = False
+    ttl: int = 1
+    while ttl <= max_hops and not res.reached:
+        h: Hop = Hop(ttl)
+        k: int = 0
+        while k < per_hop:
+            r: WinReply = win_echo(ip, ttl, timeout_ms, payload_len)
+            if r.err < 0:
+                res.err = r.err
+                return res
+            h.addrs.append(r.from_addr)
+            h.kinds.append(r.kind)
+            h.codes.append(r.code)
+            if r.kind == EV_TIMEOUT or r.kind == EV_NONE:
+                h.rtts_us.append(-1)
+            else:
+                h.rtts_us.append(r.rtt_us)
+            if r.kind == EV_REPLY:
+                res.reached = True
+            elif r.kind == EV_UNREACHABLE:
+                res.reached = True
+                res.unreachable_code = r.code
+            k += 1
+        res.hops.append(h)
+        ttl += 1
+    return res
+
+def win_traceroute(host: str, max_hops: int, per_hop: int, timeout_ms: int, payload_len: int) -> TraceResult:
+    rs: Resolved = tigr_net.resolve(host)
+    if rs.err < 0 or len(rs.ips) == 0:
+        r: TraceResult = TraceResult()
+        r.err = rs.err
+        return r
+    return win_traceroute_ip(rs.ips[0], max_hops, per_hop, timeout_ms, payload_len)

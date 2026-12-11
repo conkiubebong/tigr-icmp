@@ -1,0 +1,204 @@
+# Known-answer tests of the message codec against tests/vectors/codec.tsv (Go x/net/icmp, see
+# tests/golden/gen.go) and tests/vectors/pnet.tsv (Rust pnet_packet, tests/golden/rust).
+# Run from the repository root:  daomai run --path . tests/test_codec.tg
+import fs
+from testkit import check, check_eq, check_str, finish
+from tigr_net.addr import ip_from_octets, parse_ip
+from tigr_icmp import Message, Parsed, Marshaled, Ext, MplsLabel, parse_message, marshal, checksum, checksum6, ipv6_pseudo_header, echo_request, echo_reply, verify4, verify6
+from tigr_icmp import BODY_NIL, BODY_ECHO, BODY_DEST_UNREACH, BODY_TIME_EXCEEDED, BODY_PARAM_PROBLEM, BODY_PACKET_TOO_BIG, BODY_EXT_ECHO_REQUEST, BODY_EXT_ECHO_REPLY, BODY_RAW
+from tigr_icmp import EXT_MPLS, EXT_IFI, EXT_IDENT, EXT_RAW
+
+def hexval(c: str) -> int:
+    o: int = ord(c)
+    if o >= 97:
+        return o - 87
+    return o - 48
+
+def unhex(s: str) -> list[int]:
+    out: list[int] = []
+    if s == ".":
+        return out
+    i: int = 0
+    while i + 1 < len(s):
+        out.append(hexval(s[i]) * 16 + hexval(s[i + 1]))
+        i += 2
+    return out
+
+DIG: str = "0123456789abcdef"
+
+def hx(b: list[int]) -> str:
+    if len(b) == 0:
+        return "."
+    out: str = ""
+    i: int = 0
+    while i < len(b):
+        out = out + DIG[b[i] >> 4] + DIG[b[i] & 15]
+        i += 1
+    return out
+
+def ip_go(a: list[int]) -> str:
+    """Go's net.IP.String(): "<nil>" for none, dotted for 4 bytes and 4in6, RFC 5952 for 16."""
+    if len(a) == 0:
+        return "<nil>"
+    if len(a) == 4:
+        return str(a[0]) + "." + str(a[1]) + "." + str(a[2]) + "." + str(a[3])
+    t: str = ip_from_octets(a).text()
+    if t[0:7] == "::ffff:" and t.find(".", 0) >= 0:
+        return t[7:len(t)]
+    return t
+
+def ext_text(e: Ext) -> str:
+    if e.kind == EXT_MPLS:
+        ls: str = ""
+        i: int = 0
+        while i < len(e.labels):
+            l: MplsLabel = e.labels[i]
+            s: int = 0
+            if l.s:
+                s = 1
+            if i > 0:
+                ls = ls + " "
+            ls = ls + str(l.label) + "/" + str(l.tc) + "/" + str(s) + "/" + str(l.ttl)
+            i += 1
+        return "mpls(" + str(e.cls) + "," + str(e.sub) + ",[" + ls + "])"
+    if e.kind == EXT_IFI:
+        idx: str = "-"
+        name: str = "-"
+        mtu: str = "-"
+        addr: str = "-"
+        if e.has_if:
+            idx = str(e.if_index)
+            name = hx(e.if_name)
+            mtu = str(e.if_mtu)
+        if e.has_addr:
+            addr = ip_go(e.addr) + "|" + hx(e.zone)
+        return "ifi(" + str(e.cls) + "," + str(e.sub) + ",idx=" + idx + ",name=" + name + ",mtu=" + mtu + ",addr=" + addr + ")"
+    if e.kind == EXT_IDENT:
+        return "ident(" + str(e.cls) + "," + str(e.sub) + ",name=" + hx(e.ident_name) + ",idx=" + str(e.ident_index) + ",afi=" + str(e.afi) + ",addr=" + hx(e.ident_addr) + ")"
+    return "raw(" + hx(e.data) + ")"
+
+def exts_text(es: list[Ext]) -> str:
+    out: str = "["
+    i: int = 0
+    while i < len(es):
+        if i > 0:
+            out = out + ";"
+        out = out + ext_text(es[i])
+        i += 1
+    return out + "]"
+
+def bt(b: bool) -> str:
+    if b:
+        return "true"
+    return "false"
+
+def body_text(m: Message) -> str:
+    k: int = m.body
+    if k == BODY_NIL:
+        return "NIL"
+    if k == BODY_ECHO:
+        return "ECHO id=" + str(m.id) + " seq=" + str(m.seq) + " d=" + hx(m.data)
+    if k == BODY_DEST_UNREACH:
+        return "DU d=" + hx(m.data) + " x=" + exts_text(m.exts)
+    if k == BODY_TIME_EXCEEDED:
+        return "TE d=" + hx(m.data) + " x=" + exts_text(m.exts)
+    if k == BODY_PARAM_PROBLEM:
+        return "PP ptr=" + str(m.pointer) + " d=" + hx(m.data) + " x=" + exts_text(m.exts)
+    if k == BODY_PACKET_TOO_BIG:
+        return "PTB mtu=" + str(m.mtu) + " d=" + hx(m.data)
+    if k == BODY_EXT_ECHO_REQUEST:
+        return "EER id=" + str(m.id) + " seq=" + str(m.seq) + " local=" + bt(m.local) + " x=" + exts_text(m.exts)
+    if k == BODY_EXT_ECHO_REPLY:
+        return "EEP id=" + str(m.id) + " seq=" + str(m.seq) + " state=" + str(m.state) + " active=" + bt(m.active) + " v4=" + bt(m.has_v4) + " v6=" + bt(m.has_v6)
+    return "RAW d=" + hx(m.data)
+
+def summary(m: Message) -> str:
+    return "T=" + str(m.mtype) + " C=" + str(m.code) + " S=" + str(m.checksum) + " " + body_text(m)
+
+SRC6: list[int] = [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+DST6: list[int] = [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+
+# ------------------------------------------------ Go x/net/icmp golden vectors ---
+text: str = fs.read_text("tests/vectors/codec.tsv")
+lines: list[str] = text.replace("\r", "").split("\n")
+rows: int = 0
+errs: int = 0
+marsh: int = 0
+for line in lines:
+    if len(line) == 0 or line[0] == "#":
+        continue
+    f: list[str] = line.split("\t")
+    if len(f) < 4:
+        continue
+    rows += 1
+    proto: int = 1
+    if f[0] == "6":
+        proto = 58
+    inp: list[int] = unhex(f[1])
+    r: Parsed = parse_message(proto, inp)
+    want: str = f[2]
+    name: str = "row " + str(rows) + " " + f[0] + " " + f[1][0:40]
+    if want[0:4] == "ERR ":
+        errs += 1
+        check_str(r.err, want[4:len(want)], name + " parse error")
+        continue
+    check_str(r.err, "", name + " parses")
+    if r.err != "":
+        continue
+    check_str(summary(r.msg), want, name + " summary")
+    if f[3] != "-":
+        marsh += 1
+        psh: list[int] = []
+        if proto == 58:
+            psh = ipv6_pseudo_header(SRC6, DST6)
+        mr: Marshaled = marshal(r.msg, psh)
+        if f[3] == "ERR":
+            check(mr.err != "", name + " marshal fails like Go")
+        else:
+            check_str(mr.err, "", name + " marshals")
+            check_str(hx(mr.data), f[3], name + " marshal bytes")
+print("go rows " + str(rows) + " (" + str(errs) + " parse errors, " + str(marsh) + " re-marshaled)")
+
+# ----------------------------------------------- Rust pnet_packet golden vectors ---
+ptext: str = fs.read_text("tests/vectors/pnet.tsv").replace("\r", "")
+prow: int = 0
+for line2 in ptext.split("\n"):
+    if len(line2) == 0:
+        continue
+    g: list[str] = line2.split("\t")
+    prow += 1
+    k: str = g[0]
+    if k == "E4" or k == "R4":
+        m: Message = echo_request(1, int(g[1]), int(g[2]), unhex(g[3]))
+        if k == "R4":
+            m = echo_reply(1, int(g[1]), int(g[2]), unhex(g[3]))
+        check_str(hx(marshal(m, []).data), g[4], "pnet " + k + " " + g[1] + " " + g[2])
+    elif k == "E6":
+        src: list[int] = parse_ip(g[1]).as16()
+        dst: list[int] = parse_ip(g[2]).as16()
+        m6: Message = echo_request(58, int(g[3]), int(g[4]), unhex(g[5]))
+        check_str(hx(marshal(m6, ipv6_pseudo_header(src, dst)).data), g[6], "pnet E6 " + g[3])
+    elif k == "C4":
+        msg: list[int] = unhex(g[1])
+        check_eq(checksum(msg, 0, len(msg)), int(g[2]), "pnet C4 checksum " + str(prow))
+    elif k == "C6":
+        msg6: list[int] = unhex(g[3])
+        check_eq(checksum6(parse_ip(g[1]).as16(), parse_ip(g[2]).as16(), msg6), int(g[4]), "pnet C6 checksum " + str(prow))
+print("pnet rows " + str(prow))
+
+# ----------------------------------------------------------------- self checks ---
+echo: Message = echo_request(1, 0x1234, 7, [1, 2, 3, 4, 5])
+wire: list[int] = marshal(echo, []).data
+check(verify4(wire, 0, len(wire)), "a marshaled ICMPv4 message verifies")
+wire[9] = wire[9] ^ 1
+check(not verify4(wire, 0, len(wire)), "a flipped bit is detected")
+e6: Message = echo_request(58, 1, 2, [9, 8, 7])
+w6: list[int] = marshal(e6, ipv6_pseudo_header(SRC6, DST6)).data
+check(verify6(SRC6, DST6, w6), "a marshaled ICMPv6 message verifies")
+check(verify6(DST6, SRC6, w6), "swapping source and destination keeps the sum (it is commutative)")
+check(not verify6(SRC6, SRC6, w6), "a wrong destination address is detected")
+check_eq(len(marshal(e6, []).data), 4 + 4 + 3, "ICMPv6 without a pseudo header leaves the checksum to the kernel")
+check_eq(marshal(e6, []).data[2], 0, "checksum field stays zero")
+check_str(parse_message(7, [1, 2, 3, 4]).err, "invalid protocol", "invalid protocol")
+check_str(parse_message(1, [1, 2, 3]).err, "message too short", "too short")
+finish("test_codec")

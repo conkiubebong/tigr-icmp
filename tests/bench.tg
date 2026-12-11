@@ -1,0 +1,72 @@
+# Throughput of the codec: marshal + parse of echo messages, parse of a time-exceeded error with
+# extensions, the checksum alone. Native build:
+#   daomai build tests\bench.tg --path . --path <tigr-net> -o bench.exe      (Windows)
+#   daomai build tests\bench.tg --target=linux --path tests\select_linux --path . --path <tigr-net> -o bench   (Linux)
+import tigr_net
+from tigr_icmp import Message, Parsed, Marshaled, echo_request, marshal, parse_message, checksum, mpls_ext, MplsLabel, Ext, ipv6_pseudo_header
+from tigr_icmp import PROTO_ICMP4, PROTO_ICMP6, BODY_TIME_EXCEEDED
+
+def mb_s(bytes_total: int, ms: int) -> int:
+    if ms <= 0:
+        return -1
+    return (bytes_total // 1000) // ms
+
+payload: list[int] = []
+i: int = 0
+while i < 1400:
+    payload.append(i & 255)
+    i += 1
+
+# checksum of a 1400 byte message
+t0: int = tigr_net.now_ms()
+acc: int = 0
+n: int = 0
+while n < 20000:
+    acc += checksum(payload, 0, 1400)
+    n += 1
+t1: int = tigr_net.now_ms()
+print("checksum 1400 B x 20000: " + str(t1 - t0) + " ms = " + str(mb_s(20000 * 1400, t1 - t0)) + " MB/s (check " + str(acc) + ")")
+
+# marshal + parse of an echo with a 56 byte payload
+small: list[int] = payload[0:56]
+t0 = tigr_net.now_ms()
+n = 0
+ok: int = 0
+while n < 50000:
+    m: Message = echo_request(PROTO_ICMP4, n & 65535, n & 255, small)
+    w: list[int] = marshal(m, []).data
+    r: Parsed = parse_message(PROTO_ICMP4, w)
+    if r.err == "" and r.msg.seq == (n & 255):
+        ok += 1
+    n += 1
+t1 = tigr_net.now_ms()
+print("echo marshal+parse 64 B x 50000: " + str(t1 - t0) + " ms = " + str(50000 * 1000 // (t1 - t0 + 1)) + " messages/s (ok " + str(ok) + ")")
+
+# the same with 1400 bytes
+t0 = tigr_net.now_ms()
+n = 0
+while n < 5000:
+    m2: Message = echo_request(PROTO_ICMP6, 1, n & 255, payload)
+    w2: list[int] = marshal(m2, []).data
+    r2: Parsed = parse_message(PROTO_ICMP6, w2)
+    if r2.err == "":
+        ok += 1
+    n += 1
+t1 = tigr_net.now_ms()
+print("echo6 marshal+parse 1.4 KB x 5000: " + str(t1 - t0) + " ms = " + str(mb_s(5000 * 1400 * 2, t1 - t0)) + " MB/s of message bytes")
+
+# parse of a time exceeded with the original datagram and an MPLS extension
+te: Message = Message(PROTO_ICMP4, 11, 0, BODY_TIME_EXCEEDED)
+te.data = payload[0:60]
+te.exts = [mpls_ext([MplsLabel(16014, 4, True, 255)])]
+wte: list[int] = marshal(te, []).data
+t0 = tigr_net.now_ms()
+n = 0
+while n < 20000:
+    r3: Parsed = parse_message(PROTO_ICMP4, wte)
+    if r3.err == "" and len(r3.msg.exts) == 1:
+        ok += 1
+    n += 1
+t1 = tigr_net.now_ms()
+print("time exceeded + extension parse x 20000 (" + str(len(wte)) + " B): " + str(t1 - t0) + " ms = " + str(20000 * 1000 // (t1 - t0 + 1)) + " messages/s, " + str(mb_s(20000 * len(wte), t1 - t0)) + " MB/s")
+print("ok " + str(ok))

@@ -1,0 +1,514 @@
+# tigr_icmp/message.tg - the ICMPv4 and ICMPv6 message codec: marshal and parse of every message
+# body of golang.org/x/net/icmp (echo, destination unreachable, time exceeded, parameter problem,
+# packet too big, extended echo request and reply of RFC 8335, opaque bodies) with the multi-part
+# extensions of RFC 4884. A port of x/net/icmp message.go, echo.go, dstunreach.go,
+# timeexceeded.go, paramprob.go, packettoobig.go, multipart.go (BSD-3-Clause, LICENSE-UPSTREAM).
+#
+# Sans-IO: bytes in, bytes out, no socket, no clock. Bytes are `list[int]` with values 0..255.
+# Errors are strings with the text of Go's errors ("message too short", "invalid extension",
+# "invalid protocol", "invalid body"); "" means success.
+
+from tigr_icmp.checksum import checksum
+from tigr_icmp.ext import Ext, EXT_RAW, EXT_MPLS, EXT_IFI, EXT_IDENT, ext_len, ext_marshal, parse_extensions, ExtParse
+
+PROTO_ICMP4: int = 1            # IP protocol numbers, the `proto` argument of every call
+PROTO_ICMP6: int = 58
+
+# ICMPv4 types (RFC 792 and later)
+ICMP4_ECHO_REPLY: int = 0
+ICMP4_DEST_UNREACH: int = 3
+ICMP4_SOURCE_QUENCH: int = 4
+ICMP4_REDIRECT: int = 5
+ICMP4_ECHO: int = 8
+ICMP4_ROUTER_ADVERT: int = 9
+ICMP4_ROUTER_SOLICIT: int = 10
+ICMP4_TIME_EXCEEDED: int = 11
+ICMP4_PARAM_PROBLEM: int = 12
+ICMP4_TIMESTAMP: int = 13
+ICMP4_TIMESTAMP_REPLY: int = 14
+ICMP4_EXT_ECHO: int = 42
+ICMP4_EXT_ECHO_REPLY: int = 43
+
+# ICMPv4 destination unreachable codes
+ICMP4_NET_UNREACH: int = 0
+ICMP4_HOST_UNREACH: int = 1
+ICMP4_PROTO_UNREACH: int = 2
+ICMP4_PORT_UNREACH: int = 3
+ICMP4_FRAG_NEEDED: int = 4
+ICMP4_SRC_ROUTE_FAILED: int = 5
+ICMP4_ADMIN_PROHIBITED: int = 13
+
+# ICMPv6 types (RFC 4443, 4861, 2710, 3810)
+ICMP6_DEST_UNREACH: int = 1
+ICMP6_PACKET_TOO_BIG: int = 2
+ICMP6_TIME_EXCEEDED: int = 3
+ICMP6_PARAM_PROBLEM: int = 4
+ICMP6_ECHO_REQUEST: int = 128
+ICMP6_ECHO_REPLY: int = 129
+ICMP6_MLD_QUERY: int = 130
+ICMP6_MLD_REPORT: int = 131
+ICMP6_MLD_DONE: int = 132
+ICMP6_ROUTER_SOLICIT: int = 133
+ICMP6_ROUTER_ADVERT: int = 134
+ICMP6_NEIGHBOR_SOLICIT: int = 135
+ICMP6_NEIGHBOR_ADVERT: int = 136
+ICMP6_REDIRECT: int = 137
+ICMP6_EXT_ECHO_REQUEST: int = 160
+ICMP6_EXT_ECHO_REPLY: int = 161
+
+# ICMPv6 destination unreachable codes
+ICMP6_NO_ROUTE: int = 0
+ICMP6_ADMIN_PROHIBITED: int = 1
+ICMP6_BEYOND_SCOPE: int = 2
+ICMP6_ADDR_UNREACH: int = 3
+ICMP6_PORT_UNREACH: int = 4
+
+BODY_NIL: int = 0               # no body at all (a message of 4 bytes)
+BODY_ECHO: int = 1
+BODY_DEST_UNREACH: int = 2
+BODY_TIME_EXCEEDED: int = 3
+BODY_PARAM_PROBLEM: int = 4
+BODY_PACKET_TOO_BIG: int = 5
+BODY_EXT_ECHO_REQUEST: int = 6
+BODY_EXT_ECHO_REPLY: int = 7
+BODY_RAW: int = 8               # any other type: the bytes after the 4 byte header
+
+class Message:
+    """An ICMP message. `proto` is PROTO_ICMP4 or PROTO_ICMP6, `mtype` the type byte and `code`
+    the code; `checksum` is what the wire carried (parse) and is recomputed by marshal. `body`
+    (BODY_*) tells which fields are meaningful:
+
+    BODY_ECHO              id, seq, data
+    BODY_DEST_UNREACH      data (the original datagram), exts
+    BODY_TIME_EXCEEDED     data, exts
+    BODY_PARAM_PROBLEM     pointer, data, exts (ICMPv6: no extensions)
+    BODY_PACKET_TOO_BIG    mtu, data (ICMPv6)
+    BODY_EXT_ECHO_REQUEST  id, seq (0..255), local, exts
+    BODY_EXT_ECHO_REPLY    id, seq (0..255), state (0..7), active, has_v4, has_v6
+    BODY_RAW               data"""
+    proto: int
+    mtype: int
+    code: int
+    checksum: int
+    body: int
+    id: int
+    seq: int
+    data: list[int]
+    pointer: int
+    mtu: int
+    local: bool
+    state: int
+    active: bool
+    has_v4: bool
+    has_v6: bool
+    exts: list[Ext]
+
+    def __init__(self, proto: int, mtype: int, code: int, body: int) -> None:
+        self.proto = proto
+        self.mtype = mtype
+        self.code = code
+        self.checksum = 0
+        self.body = body
+        self.id = 0
+        self.seq = 0
+        self.data = []
+        self.pointer = 0
+        self.mtu = 0
+        self.local = False
+        self.state = 0
+        self.active = False
+        self.has_v4 = False
+        self.has_v6 = False
+        self.exts = []
+
+    def is_echo_request(self) -> bool:
+        return self.body == BODY_ECHO and ((self.proto == PROTO_ICMP4 and self.mtype == ICMP4_ECHO) or (self.proto == PROTO_ICMP6 and self.mtype == ICMP6_ECHO_REQUEST))
+
+    def is_echo_reply(self) -> bool:
+        return self.body == BODY_ECHO and ((self.proto == PROTO_ICMP4 and self.mtype == ICMP4_ECHO_REPLY) or (self.proto == PROTO_ICMP6 and self.mtype == ICMP6_ECHO_REPLY))
+
+    def is_time_exceeded(self) -> bool:
+        return self.body == BODY_TIME_EXCEEDED
+
+    def is_dest_unreachable(self) -> bool:
+        return self.body == BODY_DEST_UNREACH
+
+def echo_request(proto: int, id: int, seq: int, data: list[int]) -> Message:
+    """An echo request (type 8, or 128 for ICMPv6)."""
+    t: int = ICMP4_ECHO
+    if proto == PROTO_ICMP6:
+        t = ICMP6_ECHO_REQUEST
+    m: Message = Message(proto, t, 0, BODY_ECHO)
+    m.id = id
+    m.seq = seq
+    m.data = data
+    return m
+
+def echo_reply(proto: int, id: int, seq: int, data: list[int]) -> Message:
+    t: int = ICMP4_ECHO_REPLY
+    if proto == PROTO_ICMP6:
+        t = ICMP6_ECHO_REPLY
+    m: Message = Message(proto, t, 0, BODY_ECHO)
+    m.id = id
+    m.seq = seq
+    m.data = data
+    return m
+
+class Marshaled:
+    """Result of marshal(): the bytes, and `err` ("" on success)."""
+    data: list[int]
+    err: str
+
+    def __init__(self, data: list[int], err: str) -> None:
+        self.data = data
+        self.err = err
+
+class Parsed:
+    """Result of parse_message(): the message, and `err` ("" on success)."""
+    msg: Message
+    err: str
+
+    def __init__(self, msg: Message, err: str) -> None:
+        self.msg = msg
+        self.err = err
+
+# ------------------------------------------------------------------ helpers ---
+
+def _put16(b: list[int], at: int, v: int) -> None:
+    b[at] = (v >> 8) & 255
+    b[at + 1] = v & 255
+
+def _put32(b: list[int], at: int, v: int) -> None:
+    b[at] = (v >> 24) & 255
+    b[at + 1] = (v >> 16) & 255
+    b[at + 2] = (v >> 8) & 255
+    b[at + 3] = v & 255
+
+def _get16(b: list[int], at: int) -> int:
+    return (b[at] << 8) | b[at + 1]
+
+def _get32(b: list[int], at: int) -> int:
+    return (b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]
+
+def _zeros(n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(0)
+        i += 1
+    return out
+
+def _slice(b: list[int], start: int, end: int) -> list[int]:
+    out: list[int] = []
+    i: int = start
+    while i < end:
+        out.append(b[i])
+        i += 1
+    return out
+
+def _copy_into(dst: list[int], at: int, src: list[int]) -> None:
+    i: int = 0
+    while i < len(src) and at + i < len(dst):
+        dst[at + i] = src[i]
+        i += 1
+
+# --------------------------------------------------------------- multi-part ---
+
+def _orig_datagram_len(proto: int, n: int) -> int:
+    if n < 128:
+        return 128
+    if proto == PROTO_ICMP4:
+        return (n + 3) & (~3)
+    return (n + 7) & (~7)
+
+def _multipart_len(proto: int, with_orig: bool, data: list[int], exts: list[Ext]) -> list[int]:
+    """[body length, data length] of a multi-part body (Go multipartMessageBodyDataLen)."""
+    body_len: int = 4
+    ext_total: int = 0
+    raw_ext: bool = False
+    i: int = 0
+    while i < len(exts):
+        ext_total += ext_len(exts[i], proto)
+        if exts[i].kind == EXT_RAW:
+            raw_ext = True
+        i += 1
+    data_len: int = len(data)
+    if ext_total > 0 and with_orig:
+        data_len = _orig_datagram_len(proto, len(data))
+    if ext_total > 0 or raw_ext:
+        body_len += 4
+    body_len += data_len + ext_total
+    return [body_len, data_len]
+
+def _valid_extensions(m: Message) -> bool:
+    """Go validExtensions for the type of m."""
+    allowed_err: bool = False
+    if m.body == BODY_EXT_ECHO_REQUEST:
+        n: int = 0
+        i: int = 0
+        while i < len(m.exts):
+            if m.exts[i].kind == EXT_IDENT:
+                n += 1
+            elif m.exts[i].kind != EXT_RAW:
+                return False
+            i += 1
+        if n == 1 and len(m.exts) > 1:
+            return False
+        return True
+    if m.body == BODY_DEST_UNREACH or m.body == BODY_TIME_EXCEEDED or m.body == BODY_PARAM_PROBLEM:
+        j: int = 0
+        while j < len(m.exts):
+            k: int = m.exts[j].kind
+            if k != EXT_MPLS and k != EXT_IFI and k != EXT_RAW:
+                return False
+            j += 1
+        return True
+    return False
+
+def _marshal_multipart(proto: int, with_orig: bool, data: list[int], exts: list[Ext]) -> list[int]:
+    lens: list[int] = _multipart_len(proto, with_orig, data, exts)
+    b: list[int] = _zeros(lens[0])
+    data_len: int = lens[1]
+    _copy_into(b, 4, data)
+    if len(exts) > 0:
+        b[4 + data_len] = 32                        # version 2 << 4
+        off: int = 4 + data_len + 4
+        i: int = 0
+        while i < len(exts):
+            ext_marshal(exts[i], proto, b, off)
+            off += ext_len(exts[i], proto)
+            i += 1
+        s: int = checksum(b, 4 + data_len, len(b) - (4 + data_len))
+        b[4 + data_len + 2] = b[4 + data_len + 2] ^ ((s >> 8) & 255)
+        b[4 + data_len + 3] = b[4 + data_len + 3] ^ (s & 255)
+        if with_orig:
+            if proto == PROTO_ICMP4:
+                b[1] = (data_len // 4) & 255
+            else:
+                b[0] = (data_len // 8) & 255
+    return b
+
+class Multi:
+    data: list[int]
+    exts: list[Ext]
+
+    def __init__(self, data: list[int], exts: list[Ext]) -> None:
+        self.data = data
+        self.exts = exts
+
+def _parse_multipart(proto: int, extended_echo: bool, b: list[int], at: int) -> Multi:
+    """Go parseMultipartMessageBody over b[at:] (the body after the 4 byte header)."""
+    l: int = 0
+    if proto == PROTO_ICMP4:
+        l = 4 * b[at + 1]
+    else:
+        l = 8 * b[at]
+    none: list[Ext] = []
+    if len(b) - at == 4:
+        return Multi([], none)
+    r: ExtParse = parse_extensions(extended_echo, b, at + 4, l)
+    if r.err != "":
+        l = len(b) - at - 4
+        return Multi(_slice(b, at + 4, at + 4 + l), none)
+    return Multi(_slice(b, at + 4, at + 4 + r.data_len), r.exts)
+
+# -------------------------------------------------------------- body length ---
+
+def body_len(m: Message) -> int:
+    """The length of the marshaled body of m (Go `MessageBody.Len`)."""
+    if m.body == BODY_NIL:
+        return 0
+    if m.body == BODY_ECHO or m.body == BODY_PACKET_TOO_BIG:
+        return 4 + len(m.data)
+    if m.body == BODY_RAW:
+        return len(m.data)
+    if m.body == BODY_EXT_ECHO_REPLY:
+        return 4
+    if m.body == BODY_EXT_ECHO_REQUEST:
+        return _multipart_len(m.proto, False, [], m.exts)[0]
+    return _multipart_len(m.proto, True, m.data, m.exts)[0]
+
+def _marshal_body(m: Message) -> Marshaled:
+    proto: int = m.proto
+    if m.body == BODY_ECHO:
+        b: list[int] = _zeros(4 + len(m.data))
+        _put16(b, 0, m.id)
+        _put16(b, 2, m.seq)
+        _copy_into(b, 4, m.data)
+        return Marshaled(b, "")
+    if m.body == BODY_RAW:
+        return Marshaled(m.data, "")
+    if m.body == BODY_PACKET_TOO_BIG:
+        b2: list[int] = _zeros(4 + len(m.data))
+        _put32(b2, 0, m.mtu)
+        _copy_into(b2, 4, m.data)
+        return Marshaled(b2, "")
+    if m.body == BODY_DEST_UNREACH or m.body == BODY_TIME_EXCEEDED:
+        if not _valid_extensions(m):
+            return Marshaled([], "invalid extension")
+        return Marshaled(_marshal_multipart(proto, True, m.data, m.exts), "")
+    if m.body == BODY_PARAM_PROBLEM:
+        if proto == PROTO_ICMP4:
+            if not _valid_extensions(m):
+                return Marshaled([], "invalid extension")
+            b3: list[int] = _marshal_multipart(proto, True, m.data, m.exts)
+            b3[0] = m.pointer & 255
+            return Marshaled(b3, "")
+        b4: list[int] = _zeros(body_len(m))
+        _put32(b4, 0, m.pointer)
+        _copy_into(b4, 4, m.data)
+        return Marshaled(b4, "")
+    if m.body == BODY_EXT_ECHO_REQUEST:
+        if not _valid_extensions(m):
+            return Marshaled([], "invalid extension")
+        b5: list[int] = _marshal_multipart(proto, False, [], m.exts)
+        _put16(b5, 0, m.id)
+        b5[2] = m.seq & 255
+        if m.local:
+            b5[3] = b5[3] | 1
+        return Marshaled(b5, "")
+    if m.body == BODY_EXT_ECHO_REPLY:
+        b6: list[int] = _zeros(4)
+        _put16(b6, 0, m.id)
+        b6[2] = m.seq & 255
+        b6[3] = (m.state << 5) & 224
+        if m.active:
+            b6[3] = b6[3] | 4
+        if m.has_v4:
+            b6[3] = b6[3] | 2
+        if m.has_v6:
+            b6[3] = b6[3] | 1
+        return Marshaled(b6, "")
+    return Marshaled([], "invalid body")
+
+def marshal(m: Message, psh: list[int]) -> Marshaled:
+    """The wire bytes of m. ICMPv4: the checksum is always calculated. ICMPv6: calculated when
+    `psh` is the 40 byte pseudo header (ipv6_pseudo_header), left zero when `psh` is empty
+    (a raw ICMPv6 socket of the kernel fills it in). Go `Message.Marshal`."""
+    if m.proto != PROTO_ICMP4 and m.proto != PROTO_ICMP6:
+        return Marshaled([], "invalid protocol")
+    use_psh: bool = m.proto == PROTO_ICMP6 and len(psh) > 0
+    b: list[int] = []
+    if use_psh:
+        i: int = 0
+        while i < len(psh):
+            b.append(psh[i])
+            i += 1
+    base: int = len(b)
+    b.append(m.mtype & 255)
+    b.append(m.code & 255)
+    b.append(0)
+    b.append(0)
+    if m.body != BODY_NIL and body_len(m) != 0:
+        mb: Marshaled = _marshal_body(m)
+        if mb.err != "":
+            return Marshaled([], mb.err)
+        j: int = 0
+        while j < len(mb.data):
+            b.append(mb.data[j])
+            j += 1
+    if m.proto == PROTO_ICMP6:
+        if not use_psh:
+            return Marshaled(b, "")
+        _put32(b, 32, len(b) - base)
+    s: int = checksum(b, 0, len(b))
+    b[base + 2] = b[base + 2] ^ ((s >> 8) & 255)
+    b[base + 3] = b[base + 3] ^ (s & 255)
+    return Marshaled(_slice(b, base, len(b)), "")
+
+# ------------------------------------------------------------------ parsing ---
+
+def _known_body(proto: int, t: int) -> int:
+    if proto == PROTO_ICMP4:
+        if t == ICMP4_DEST_UNREACH:
+            return BODY_DEST_UNREACH
+        if t == ICMP4_TIME_EXCEEDED:
+            return BODY_TIME_EXCEEDED
+        if t == ICMP4_PARAM_PROBLEM:
+            return BODY_PARAM_PROBLEM
+        if t == ICMP4_ECHO or t == ICMP4_ECHO_REPLY:
+            return BODY_ECHO
+        if t == ICMP4_EXT_ECHO:
+            return BODY_EXT_ECHO_REQUEST
+        if t == ICMP4_EXT_ECHO_REPLY:
+            return BODY_EXT_ECHO_REPLY
+        return BODY_RAW
+    if t == ICMP6_DEST_UNREACH:
+        return BODY_DEST_UNREACH
+    if t == ICMP6_PACKET_TOO_BIG:
+        return BODY_PACKET_TOO_BIG
+    if t == ICMP6_TIME_EXCEEDED:
+        return BODY_TIME_EXCEEDED
+    if t == ICMP6_PARAM_PROBLEM:
+        return BODY_PARAM_PROBLEM
+    if t == ICMP6_ECHO_REQUEST or t == ICMP6_ECHO_REPLY:
+        return BODY_ECHO
+    if t == ICMP6_EXT_ECHO_REQUEST:
+        return BODY_EXT_ECHO_REQUEST
+    if t == ICMP6_EXT_ECHO_REPLY:
+        return BODY_EXT_ECHO_REPLY
+    return BODY_RAW
+
+def parse_message(proto: int, b: list[int]) -> Parsed:
+    """Parse b as an ICMP message of protocol 1 (ICMPv4) or 58 (ICMPv6). The checksum is not
+    verified (use verify4 / verify6). Go `icmp.ParseMessage`; the error strings are Go's."""
+    dummy: Message = Message(proto, 0, 0, BODY_NIL)
+    if len(b) < 4:
+        return Parsed(dummy, "message too short")
+    if proto != PROTO_ICMP4 and proto != PROTO_ICMP6:
+        return Parsed(dummy, "invalid protocol")
+    m: Message = Message(proto, b[0], b[1], BODY_NIL)
+    m.checksum = _get16(b, 2)
+    kind: int = _known_body(proto, m.mtype)
+    m.body = kind
+    n: int = len(b) - 4
+    if kind == BODY_RAW:
+        m.data = _slice(b, 4, len(b))
+        return Parsed(m, "")
+    if kind == BODY_ECHO:
+        if n < 4:
+            return Parsed(dummy, "message too short")
+        m.id = _get16(b, 4)
+        m.seq = _get16(b, 6)
+        if n > 4:
+            m.data = _slice(b, 8, len(b))
+        return Parsed(m, "")
+    if kind == BODY_PACKET_TOO_BIG:
+        if n < 4:
+            return Parsed(dummy, "message too short")
+        m.mtu = _get32(b, 4)
+        if n > 4:
+            m.data = _slice(b, 8, len(b))
+        return Parsed(m, "")
+    if kind == BODY_EXT_ECHO_REPLY:
+        if n < 4:
+            return Parsed(dummy, "message too short")
+        m.id = _get16(b, 4)
+        m.seq = b[6]
+        m.state = b[7] >> 5
+        m.active = (b[7] & 4) != 0
+        m.has_v4 = (b[7] & 2) != 0
+        m.has_v6 = (b[7] & 1) != 0
+        return Parsed(m, "")
+    if kind == BODY_EXT_ECHO_REQUEST:
+        if n < 4:
+            return Parsed(dummy, "message too short")
+        m.id = _get16(b, 4)
+        m.seq = b[6]
+        m.local = (b[7] & 1) != 0
+        mp: Multi = _parse_multipart(proto, True, b, 4)
+        m.exts = mp.exts
+        return Parsed(m, "")
+    # destination unreachable, time exceeded, parameter problem
+    if n < 4:
+        return Parsed(dummy, "message too short")
+    if kind == BODY_PARAM_PROBLEM and proto == PROTO_ICMP6:
+        m.pointer = _get32(b, 4)
+        m.data = _slice(b, 8, len(b))
+        return Parsed(m, "")
+    if kind == BODY_PARAM_PROBLEM:
+        m.pointer = b[4]
+    mp2: Multi = _parse_multipart(proto, False, b, 4)
+    m.data = mp2.data
+    m.exts = mp2.exts
+    return Parsed(m, "")

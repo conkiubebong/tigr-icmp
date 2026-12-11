@@ -1,0 +1,249 @@
+# The sans-IO ping / traceroute engine against scripted messages: no socket, no clock.
+#   daomai run --path . --path <tigr-net> tests/test_engine.tg
+from testkit import check, check_eq, check_str, finish
+from tigr_icmp import Message, Ext, echo_request, echo_reply, marshal, parse_message, ipv6_pseudo_header
+from tigr_icmp import PROTO_ICMP4, PROTO_ICMP6, ICMP4_DEST_UNREACH, ICMP4_TIME_EXCEEDED, ICMP6_DEST_UNREACH, ICMP6_PACKET_TOO_BIG, ICMP6_TIME_EXCEEDED, BODY_TIME_EXCEEDED, BODY_DEST_UNREACH, BODY_PACKET_TOO_BIG
+from tigr_icmp.engine import Engine, Event, Out, Tracer, Hop, PingStats, EV_NONE, EV_REPLY, EV_TTL_EXCEEDED, EV_UNREACHABLE, EV_TOO_BIG, EV_TIMEOUT, isqrt
+from tigr_icmp.ip import parse_quoted, Quoted, ipv4_header_len, same_addr
+
+def ip4_header(src: list[int], dst: list[int], proto: int, total: int) -> list[int]:
+    h: list[int] = [69, 0, (total >> 8) & 255, total & 255, 0, 1, 0, 0, 1, proto, 0, 0]
+    h.extend(src)
+    h.extend(dst)
+    return h
+
+def ip6_header(src: list[int], dst: list[int], nh: int, plen: int) -> list[int]:
+    h: list[int] = [96, 0, 0, 0, (plen >> 8) & 255, plen & 255, nh, 1]
+    h.extend(src)
+    h.extend(dst)
+    return h
+
+A: list[int] = [10, 0, 0, 1]
+R: list[int] = [10, 0, 0, 2]
+B: list[int] = [192, 0, 2, 9]
+C: list[int] = [192, 0, 2, 10]
+A6: list[int] = [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+R6: list[int] = [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+B6: list[int] = [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]
+
+def quoted4(src: list[int], dst: list[int], wire: list[int]) -> list[int]:
+    q: list[int] = ip4_header(src, dst, 1, 20 + len(wire))
+    q.extend(wire)
+    return q
+
+def error4(mtype: int, code: int, quoted: list[int]) -> list[int]:
+    m: Message = Message(PROTO_ICMP4, mtype, code, BODY_TIME_EXCEEDED)
+    if mtype == ICMP4_DEST_UNREACH:
+        m.body = BODY_DEST_UNREACH
+    m.data = quoted
+    return marshal(m, []).data
+
+# ---------------------------------------------------------- echo reply matching ---
+e: Engine = Engine(PROTO_ICMP4, 0x4242, False)
+o1: Out = e.request(B, 64, 1000, 1000000, 7, 32)
+check_eq(len(o1.data), 8 + 32, "request length")
+check_eq(o1.ttl, 64, "request ttl")
+check_eq(e.outstanding(), 1, "one probe outstanding")
+sent: Message = parse_message(PROTO_ICMP4, o1.data).msg
+check(sent.is_echo_request(), "built an echo request")
+check_eq(sent.id, 0x4242, "ident in the request")
+check_eq(sent.seq, 0, "first sequence")
+reply: list[int] = marshal(echo_reply(PROTO_ICMP4, 0x4242, 0, sent.data), []).data
+
+check_eq(e.on_message(reply, C, 55, 1100000).kind, EV_NONE, "reply from another address is ignored")
+bad_id: list[int] = marshal(echo_reply(PROTO_ICMP4, 0x4243, 0, sent.data), []).data
+check_eq(e.on_message(bad_id, B, 55, 1100000).kind, EV_NONE, "reply with another identifier is ignored")
+bad_seq: list[int] = marshal(echo_reply(PROTO_ICMP4, 0x4242, 5, sent.data), []).data
+check_eq(e.on_message(bad_seq, B, 55, 1100000).kind, EV_NONE, "reply with another sequence is ignored")
+check_eq(e.on_message(o1.data, B, 55, 1100000).kind, EV_NONE, "an echo REQUEST is not a reply")
+check_eq(e.on_message([0, 1, 2], B, 55, 1100000).kind, EV_NONE, "garbage is ignored")
+check_eq(e.outstanding(), 1, "ignored messages leave the probe outstanding")
+got: Event = e.on_message(reply, B, 55, 1234567)
+check_eq(got.kind, EV_REPLY, "matching reply")
+check_eq(got.token, 7, "token comes back")
+check_eq(got.rtt_us, 234567, "round trip in microseconds")
+check_eq(got.ip_ttl, 55, "ip ttl carried")
+check_eq(got.size, 40, "size")
+check_eq(e.outstanding(), 0, "probe is gone")
+check_eq(e.on_message(reply, B, 55, 1234567).kind, EV_NONE, "a duplicate reply is ignored")
+
+# ----------------------------------------- shared socket: many targets at once ---
+e2: Engine = Engine(PROTO_ICMP4, 7, False)
+oa: Out = e2.request(B, 64, 500, 0, 100, 8)
+ob: Out = e2.request(C, 64, 500, 10, 200, 8)
+oc: Out = e2.request(B, 64, 500, 20, 300, 8)
+check_eq(e2.outstanding(), 3, "three probes")
+rc: Event = e2.on_message(marshal(echo_reply(PROTO_ICMP4, 7, 1, oc.data[8:len(oc.data)]), []).data, C, 64, 5000)
+check_eq(rc.kind, EV_REPLY, "C answers its probe (seq 1)")
+check_eq(rc.token, 200, "token of the probe sent to C")
+rb2: Event = e2.on_message(marshal(echo_reply(PROTO_ICMP4, 7, 2, []), []).data, B, 64, 6000)
+check_eq(rb2.token, 300, "B answers seq 2")
+check_eq(e2.next_deadline_us(), 500000, "earliest deadline is that of the first probe")
+ex: list[Event] = e2.expire(500001)
+check_eq(len(ex), 1, "only the first probe expired")
+check_eq(ex[0].kind, EV_TIMEOUT, "timeout event")
+check_eq(ex[0].token, 100, "timeout token")
+check_eq(e2.outstanding(), 0, "nothing left")
+check_eq(e2.next_deadline_us(), -1, "no deadline")
+
+# ------------------------------------------------------- kernel rewrites the id ---
+ek: Engine = Engine(PROTO_ICMP4, 1, True)
+ok: Out = ek.request(B, 0, 1000, 0, 1, 8)
+rk: Event = ek.on_message(marshal(echo_reply(PROTO_ICMP4, 31337, 0, []), []).data, B, 64, 100)
+check_eq(rk.kind, EV_REPLY, "datagram socket: identifier is not compared")
+ok2: Out = ek.request(B, 0, 1000, 0, 2, 8)
+check_eq(ek.on_message(marshal(echo_reply(PROTO_ICMP4, 31337, 9, []), []).data, B, 64, 100).kind, EV_NONE, "datagram socket: sequence still is")
+
+# ------------------------------------------------ errors quote the probe sent ---
+e3: Engine = Engine(PROTO_ICMP4, 0x1111, False)
+p3: Out = e3.request(B, 3, 1000, 0, 55, 16)
+te: list[int] = error4(ICMP4_TIME_EXCEEDED, 0, quoted4(A, B, p3.data))
+ev: Event = e3.on_message(te, R, 64, 700)
+check_eq(ev.kind, EV_TTL_EXCEEDED, "time exceeded is recognised")
+check_eq(ev.token, 55, "time exceeded finds its probe")
+check(same_addr(ev.from_addr, R), "responder is the router")
+check_eq(ev.rtt_us, 700, "rtt of the error")
+p4: Out = e3.request(B, 64, 1000, 0, 56, 16)
+du: list[int] = error4(ICMP4_DEST_UNREACH, 1, quoted4(A, B, p4.data))
+ev2: Event = e3.on_message(du, R, 64, 900)
+check_eq(ev2.kind, EV_UNREACHABLE, "destination unreachable")
+check_eq(ev2.code, 1, "its code (host unreachable)")
+# a quote of a probe of somebody else is ignored (another identifier)
+other: list[int] = marshal(echo_request(PROTO_ICMP4, 0x2222, 9, [1, 2, 3, 4]), []).data
+p5: Out = e3.request(B, 64, 1000, 0, 57, 16)
+check_eq(e3.on_message(error4(ICMP4_TIME_EXCEEDED, 0, quoted4(A, B, other)), R, 64, 10).kind, EV_NONE, "foreign quote ignored")
+# quoting only 8 bytes of ICMP is enough
+short_q: list[int] = quoted4(A, B, p5.data[0:8])
+check_eq(e3.on_message(error4(ICMP4_TIME_EXCEEDED, 0, short_q), R, 64, 10).token, 57, "an 8 byte quote is enough")
+# a quoted UDP packet is not ours
+p6: Out = e3.request(B, 64, 1000, 0, 58, 16)
+udpq: list[int] = ip4_header(A, B, 17, 28)
+udpq.extend([0, 1, 0, 2, 0, 8, 0, 0])
+check_eq(e3.on_message(error4(ICMP4_TIME_EXCEEDED, 0, udpq), R, 64, 10).kind, EV_NONE, "a quoted UDP datagram is not ours")
+# too short quote
+check_eq(e3.on_message(error4(ICMP4_TIME_EXCEEDED, 0, [69, 0, 0]), R, 64, 10).kind, EV_NONE, "a truncated quote is ignored")
+
+# --------------------------------------------------------------------- ICMPv6 ---
+e6: Engine = Engine(PROTO_ICMP6, 0x6666, False)
+q6: Out = e6.request(B6, 64, 1000, 0, 9, 1400)
+check_eq(len(q6.data), 8 + 1400, "ICMPv6 request length")
+check_eq(q6.data[0], 128, "ICMPv6 echo request type")
+check_eq(q6.data[2], 0, "checksum is left to the kernel")
+r6: Event = e6.on_message(marshal(echo_reply(PROTO_ICMP6, 0x6666, 0, []), []).data, B6, 60, 1000)
+check_eq(r6.kind, EV_REPLY, "ICMPv6 echo reply")
+q7: Out = e6.request(B6, 64, 1000, 0, 10, 1400)
+quote6: list[int] = ip6_header(A6, B6, 58, len(q7.data))
+quote6.extend(q7.data[0:48])
+ptb: Message = Message(PROTO_ICMP6, ICMP6_PACKET_TOO_BIG, 0, BODY_PACKET_TOO_BIG)
+ptb.mtu = 1280
+ptb.data = quote6
+tb: Event = e6.on_message(marshal(ptb, []).data, R6, 64, 50)
+check_eq(tb.kind, EV_TOO_BIG, "packet too big")
+check_eq(tb.value, 1280, "its MTU")
+check_eq(tb.token, 10, "finds the probe")
+q8: Out = e6.request(B6, 5, 1000, 0, 11, 8)
+quote8: list[int] = ip6_header(A6, B6, 58, 16)
+quote8.extend(q8.data)
+tx6: Message = Message(PROTO_ICMP6, ICMP6_TIME_EXCEEDED, 0, BODY_TIME_EXCEEDED)
+tx6.data = quote8
+check_eq(e6.on_message(marshal(tx6, []).data, R6, 64, 50).kind, EV_TTL_EXCEEDED, "ICMPv6 time exceeded")
+# a quote that starts with a hop-by-hop extension header
+q9: Out = e6.request(B6, 5, 1000, 0, 12, 8)
+quote9: list[int] = ip6_header(A6, B6, 0, 24)
+quote9[6] = 0
+quote9.extend([58, 0, 1, 4, 0, 0, 0, 0])
+quote9.extend(q9.data)
+du6: Message = Message(PROTO_ICMP6, ICMP6_DEST_UNREACH, 4, BODY_DEST_UNREACH)
+du6.data = quote9
+d6: Event = e6.on_message(marshal(du6, []).data, B6, 64, 50)
+check_eq(d6.kind, EV_UNREACHABLE, "unreachable behind an extension header")
+check_eq(d6.code, 4, "port unreachable code")
+check_eq(d6.token, 12, "found through the extension header")
+
+# ------------------------------------------------------------------- Tracer ---
+e7: Engine = Engine(PROTO_ICMP4, 0x7777, False)
+t: Tracer = Tracer(e7, B, 1, 8, 2, 500, 8)
+outs: list[Out] = t.begin(0)
+check_eq(len(outs), 2, "two probes for the first hop")
+check_eq(outs[0].ttl, 1, "hop 1 uses ttl 1")
+now: int = 1000
+# hop 1: R answers both probes with time exceeded
+i: int = 0
+while i < 2:
+    t.feed(e7.on_message(error4(ICMP4_TIME_EXCEEDED, 0, quoted4(A, B, outs[i].data)), R, 64, now + 100 * (i + 1)))
+    i += 1
+check(t.hop_done(), "hop 1 is done")
+outs = t.advance(now)
+check_eq(len(outs), 2, "two probes for hop 2")
+check_eq(outs[0].ttl, 2, "hop 2 uses ttl 2")
+# hop 2: first probe answered by C (an equal-cost path), second times out
+t.feed(e7.on_message(error4(ICMP4_TIME_EXCEEDED, 0, quoted4(A, B, outs[0].data)), C, 64, now + 300))
+check(not t.hop_done(), "not done while one probe is out")
+for te2 in e7.expire(now + 600000):
+    t.feed(te2)
+check(t.hop_done(), "hop 2 done after the timeout")
+outs = t.advance(now + 600000)
+check_eq(outs[0].ttl, 3, "hop 3")
+# hop 3: the target answers
+check_eq(t.hops[1].rtts_us[1], -1, "the timed out probe has no rtt")
+check_eq(len(t.hops[1].addrs[1]), 0, "and no address")
+i = 0
+while i < 2:
+    sentm: Message = parse_message(PROTO_ICMP4, outs[i].data).msg
+    t.feed(e7.on_message(marshal(echo_reply(PROTO_ICMP4, sentm.id, sentm.seq, sentm.data), []).data, B, 60, now + 700000 + i))
+    i += 1
+check(t.hop_done(), "hop 3 done")
+outs = t.advance(now + 800000)
+check(t.finished, "the trace finished")
+check(t.reached, "target reached")
+check_eq(len(t.hops), 3, "three hops")
+check_eq(len(outs), 0, "no further probes")
+check(same_addr(t.hops[0].addrs[0], R), "hop 1 is the router")
+check(same_addr(t.hops[1].addrs[0], C), "hop 2 is C")
+check_eq(t.hops[2].kinds[0], EV_REPLY, "hop 3 is the reply")
+
+# unreachable from a router ends the trace
+e8: Engine = Engine(PROTO_ICMP4, 0x8888, False)
+t8: Tracer = Tracer(e8, B, 1, 8, 1, 500, 8)
+o8: list[Out] = t8.begin(0)
+t8.feed(e8.on_message(error4(ICMP4_DEST_UNREACH, 0, quoted4(A, B, o8[0].data)), R, 64, 50))
+t8.advance(60)
+check(t8.finished and t8.reached, "an unreachable answer ends the trace")
+check_eq(t8.unreachable_code, 0, "with its code")
+# max ttl ends the trace
+e9: Engine = Engine(PROTO_ICMP4, 0x9999, False)
+t9: Tracer = Tracer(e9, B, 1, 2, 1, 100, 8)
+o9: list[Out] = t9.begin(0)
+for x in e9.expire(1000000):
+    t9.feed(x)
+o9 = t9.advance(1000000)
+check_eq(len(o9), 1, "hop 2 is probed")
+for x2 in e9.expire(2000000):
+    t9.feed(x2)
+t9.advance(2000000)
+check(t9.finished and not t9.reached, "the trace ends at max ttl without reaching")
+check_eq(len(t9.hops), 2, "two silent hops")
+
+# ----------------------------------------------------------- ip helpers, stats ---
+check_eq(ipv4_header_len(ip4_header(A, B, 1, 28), 0), 20, "ipv4 header length")
+check_eq(ipv4_header_len([0x46, 0, 0], 0), -1, "short header")
+check(same_addr([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 10, 0, 0, 1], A), "IPv4-mapped equals IPv4")
+check(not same_addr(A, R), "different addresses differ")
+check_eq(isqrt(0), 0, "isqrt 0")
+check_eq(isqrt(99), 9, "isqrt 99")
+check_eq(isqrt(100), 10, "isqrt 100")
+check_eq(isqrt(1000000000000), 1000000, "isqrt 1e12")
+st: PingStats = PingStats()
+st.add_sent()
+st.add_sent()
+st.add_sent()
+st.add_sent()
+st.add_reply(10000)
+st.add_reply(20000)
+st.add_reply(30000)
+check_eq(st.loss_percent(), 25, "loss")
+check_eq(st.min_us(), 10000, "min")
+check_eq(st.max_us(), 30000, "max")
+check_eq(st.avg_us(), 20000, "avg")
+check_eq(st.mdev_us(), 8164, "mdev (population standard deviation of 10, 20, 30 ms)")
+finish("test_engine")

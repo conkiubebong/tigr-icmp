@@ -1,0 +1,464 @@
+# tigr_icmp/ext.tg - ICMP multi-part extensions: the structure of RFC 4884, MPLS label stacks
+# (RFC 4950), interface information (RFC 5837) and interface identification of extended echo
+# (RFC 8335). A port of golang.org/x/net/icmp extension.go, mpls.go, interface.go (BSD-3-Clause,
+# see LICENSE-UPSTREAM). Bytes are `list[int]` with values 0..255.
+
+EXT_RAW: int = 0
+EXT_MPLS: int = 1
+EXT_IFI: int = 2                # interface information (RFC 5837)
+EXT_IDENT: int = 3              # interface identification (RFC 8335)
+
+IFI_MTU: int = 1                # attribute bits of the sub-type of an interface information object
+IFI_NAME: int = 2
+IFI_ADDR: int = 4
+IFI_INDEX: int = 8
+
+IDENT_BY_NAME: int = 1
+IDENT_BY_INDEX: int = 2
+IDENT_BY_ADDRESS: int = 3
+
+class MplsLabel:
+    """One entry of an MPLS label stack."""
+    label: int
+    tc: int
+    s: bool
+    ttl: int
+
+    def __init__(self, label: int, tc: int, s: bool, ttl: int) -> None:
+        self.label = label
+        self.tc = tc
+        self.s = s
+        self.ttl = ttl
+
+class Ext:
+    """One extension object. `kind` is EXT_MPLS, EXT_IFI, EXT_IDENT or EXT_RAW; only the fields
+    of that kind are used. `cls` and `sub` are the class number and sub-type of the object
+    header (marshal sets the class of the known kinds itself, like Go).
+
+    EXT_MPLS:  labels.
+    EXT_IFI:   has_if / if_index / if_name / if_mtu, has_addr / addr (4 or 16 octets) / zone.
+               The sub-type `sub` is a bit set of IFI_* naming the attributes present on the
+               wire; marshal writes the attributes the fields imply and the sub-type as given.
+    EXT_IDENT: ident_name (bytes), ident_index, afi, ident_addr (bytes); `sub` is IDENT_BY_*.
+    EXT_RAW:   data, the whole object including its header."""
+    kind: int
+    cls: int
+    sub: int
+    labels: list[MplsLabel]
+    has_if: bool
+    if_index: int
+    if_name: list[int]
+    if_mtu: int
+    has_addr: bool
+    addr: list[int]
+    zone: list[int]
+    ident_name: list[int]
+    ident_index: int
+    afi: int
+    ident_addr: list[int]
+    data: list[int]
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.cls = 0
+        self.sub = 0
+        self.labels = []
+        self.has_if = False
+        self.if_index = 0
+        self.if_name = []
+        self.if_mtu = 0
+        self.has_addr = False
+        self.addr = []
+        self.zone = []
+        self.ident_name = []
+        self.ident_index = 0
+        self.afi = 0
+        self.ident_addr = []
+        self.data = []
+
+def mpls_ext(labels: list[MplsLabel]) -> Ext:
+    e: Ext = Ext(EXT_MPLS)
+    e.cls = 1
+    e.sub = 1
+    e.labels = labels
+    return e
+
+def raw_ext(data: list[int]) -> Ext:
+    e: Ext = Ext(EXT_RAW)
+    e.data = data
+    return e
+
+def _csum(b: list[int], off: int, n: int) -> int:
+    s: int = 0
+    i: int = off
+    end: int = off + n
+    while i + 1 < end:
+        s += (b[i] << 8) | b[i + 1]
+        i += 2
+    if i < end:
+        s += b[i] << 8
+    while (s >> 16) != 0:
+        s = (s & 65535) + (s >> 16)
+    return (~s) & 65535
+
+def _zeros(n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(0)
+        i += 1
+    return out
+
+def _put16(b: list[int], at: int, v: int) -> None:
+    b[at] = (v >> 8) & 255
+    b[at + 1] = v & 255
+
+def _put32(b: list[int], at: int, v: int) -> None:
+    b[at] = (v >> 24) & 255
+    b[at + 1] = (v >> 16) & 255
+    b[at + 2] = (v >> 8) & 255
+    b[at + 3] = v & 255
+
+def _get16(b: list[int], at: int) -> int:
+    return (b[at] << 8) | b[at + 1]
+
+def _get32(b: list[int], at: int) -> int:
+    return (b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]
+
+def _slice(b: list[int], start: int, end: int) -> list[int]:
+    out: list[int] = []
+    i: int = start
+    while i < end:
+        out.append(b[i])
+        i += 1
+    return out
+
+def _trim_nul(b: list[int]) -> list[int]:
+    start: int = 0
+    end: int = len(b)
+    while start < end and b[start] == 0:
+        start += 1
+    while end > start and b[end - 1] == 0:
+        end -= 1
+    return _slice(b, start, end)
+
+def _is4(addr: list[int]) -> bool:
+    return len(addr) == 4
+
+def _is6(addr: list[int]) -> bool:
+    return len(addr) == 16
+
+# ----------------------------------------------------------------- lengths ---
+
+def _name_len(e: Ext) -> int:
+    if len(e.if_name) > 63:
+        return 64
+    l: int = 1 + len(e.if_name)
+    return (l + 3) & (~3)
+
+def ifi_attrs(e: Ext, proto: int) -> int:
+    """The attribute bits (IFI_*) the fields of an interface information object imply for an
+    ICMP of protocol `proto` (1 or 58)."""
+    attrs: int = 0
+    if e.has_if and e.if_index > 0:
+        attrs = attrs | IFI_INDEX
+        if len(e.if_name) > 0:
+            attrs = attrs | IFI_NAME
+        if e.if_mtu > 0:
+            attrs = attrs | IFI_MTU
+    if e.has_addr:
+        if proto == 1 and _is4(e.addr):
+            attrs = attrs | IFI_ADDR
+        elif proto == 58 and _is6(e.addr):
+            attrs = attrs | IFI_ADDR
+    return attrs
+
+def ext_len(e: Ext, proto: int) -> int:
+    """The length of the marshaled object in bytes."""
+    if e.kind == EXT_MPLS:
+        return 4 + 4 * len(e.labels)
+    if e.kind == EXT_IFI:
+        attrs: int = ifi_attrs(e, proto)
+        l: int = 4
+        if (attrs & IFI_INDEX) != 0:
+            l += 4
+            if (attrs & IFI_NAME) != 0:
+                l += _name_len(e)
+            if (attrs & IFI_MTU) != 0:
+                l += 4
+        if (attrs & IFI_ADDR) != 0:
+            if proto == 1:
+                l += 4 + 4
+            else:
+                l += 4 + 16
+        return l
+    if e.kind == EXT_IDENT:
+        if e.sub == IDENT_BY_NAME:
+            nl: int = len(e.ident_name)
+            if nl > 255:
+                nl = 255
+            return 4 + ((nl + 3) & (~3))
+        if e.sub == IDENT_BY_INDEX:
+            return 8
+        if e.sub == IDENT_BY_ADDRESS:
+            return 8 + ((len(e.ident_addr) + 3) & (~3))
+        return 4
+    return len(e.data)
+
+# --------------------------------------------------------------- marshaling ---
+
+def ext_marshal(e: Ext, proto: int, b: list[int], at: int) -> None:
+    """Write the object into b at `at` (b must be long enough: ext_len bytes)."""
+    l: int = ext_len(e, proto)
+    if e.kind == EXT_MPLS:
+        _put16(b, at, l)
+        b[at + 2] = 1
+        b[at + 3] = 1
+        off: int = at + 4
+        i: int = 0
+        while i < len(e.labels):
+            ll: MplsLabel = e.labels[i]
+            b[off] = (ll.label >> 12) & 255
+            b[off + 1] = (ll.label >> 4) & 255
+            b[off + 2] = (ll.label << 4) & 240
+            b[off + 2] = b[off + 2] | ((ll.tc << 1) & 14)
+            if ll.s:
+                b[off + 2] = b[off + 2] | 1
+            b[off + 3] = ll.ttl & 255
+            off += 4
+            i += 1
+        return
+    if e.kind == EXT_IFI:
+        attrs: int = ifi_attrs(e, proto)
+        _put16(b, at, l)
+        b[at + 2] = 2
+        b[at + 3] = e.sub & 255
+        p: int = at + 4
+        if (attrs & IFI_INDEX) != 0:
+            _put32(b, p, e.if_index)
+            p += 4
+        if (attrs & IFI_ADDR) != 0:
+            if proto == 1:
+                _put16(b, p, 1)
+                k: int = 0
+                while k < 4:
+                    b[p + 4 + k] = e.addr[k]
+                    k += 1
+                p += 8
+            else:
+                _put16(b, p, 2)
+                k2: int = 0
+                while k2 < 16:
+                    b[p + 4 + k2] = e.addr[k2]
+                    k2 += 1
+                p += 20
+        if (attrs & IFI_NAME) != 0:
+            nl: int = _name_len(e)
+            b[p] = nl
+            k3: int = 0
+            while k3 < len(e.if_name) and 1 + k3 < nl:
+                b[p + 1 + k3] = e.if_name[k3]
+                k3 += 1
+            p += nl
+        if (attrs & IFI_MTU) != 0:
+            _put32(b, p, e.if_mtu)
+            p += 4
+        return
+    if e.kind == EXT_IDENT:
+        _put16(b, at, l)
+        b[at + 2] = 3
+        b[at + 3] = e.sub & 255
+        if e.sub == IDENT_BY_NAME:
+            k4: int = 0
+            while k4 < len(e.ident_name) and at + 4 + k4 < at + l:
+                b[at + 4 + k4] = e.ident_name[k4]
+                k4 += 1
+        elif e.sub == IDENT_BY_INDEX:
+            _put32(b, at + 4, e.ident_index)
+        elif e.sub == IDENT_BY_ADDRESS:
+            _put16(b, at + 4, e.afi)
+            b[at + 6] = len(e.ident_addr) & 255
+            k5: int = 0
+            while k5 < len(e.ident_addr):
+                b[at + 8 + k5] = e.ident_addr[k5]
+                k5 += 1
+        return
+    k6: int = 0
+    while k6 < len(e.data):
+        b[at + k6] = e.data[k6]
+        k6 += 1
+
+# ------------------------------------------------------------------ parsing ---
+
+class ExtParse:
+    """Result of parse_extensions: the objects, the length of the data in front of the extension
+    header, and `err` ("" or Go's message: "no extension", "invalid extension",
+    "message too short")."""
+    exts: list[Ext]
+    data_len: int
+    err: str
+
+    def __init__(self, exts: list[Ext], data_len: int, err: str) -> None:
+        self.exts = exts
+        self.data_len = data_len
+        self.err = err
+
+class ExtOne:
+    ext: Ext
+    err: str
+
+    def __init__(self, ext: Ext, err: str) -> None:
+        self.ext = ext
+        self.err = err
+
+def valid_ext_header(b: list[int], at: int) -> bool:
+    v: int = (b[at] & 240) >> 4
+    s: int = _get16(b, at + 2)
+    if s != 0:
+        s = _csum(b, at, len(b) - at)
+    if v != 2 or s != 0:
+        return False
+    return True
+
+def _parse_mpls(b: list[int]) -> Ext:
+    e: Ext = Ext(EXT_MPLS)
+    e.cls = b[2]
+    e.sub = b[3]
+    p: int = 4
+    while len(b) - p >= 4:
+        e.labels.append(MplsLabel((b[p] << 12) | (b[p + 1] << 4) | (b[p + 2] >> 4), (b[p + 2] & 14) >> 1, (b[p + 2] & 1) != 0, b[p + 3]))
+        p += 4
+    return e
+
+def _parse_ifi(b: list[int]) -> ExtOne:
+    e: Ext = Ext(EXT_IFI)
+    e.cls = b[2]
+    e.sub = b[3]
+    if (e.sub & (IFI_INDEX | IFI_NAME | IFI_MTU)) != 0:
+        e.has_if = True
+    if (e.sub & IFI_ADDR) != 0:
+        e.has_addr = True
+    attrs: int = e.sub & (IFI_INDEX | IFI_ADDR | IFI_NAME | IFI_MTU)
+    p: int = 4
+    n: int = len(b)
+    while n - p > 0 and attrs != 0:
+        if (attrs & IFI_INDEX) != 0:
+            if n - p < 4:
+                return ExtOne(e, "message too short")
+            e.if_index = _get32(b, p)
+            p += 4
+            attrs = attrs & (~IFI_INDEX)
+        elif (attrs & IFI_ADDR) != 0:
+            if n - p < 4:
+                return ExtOne(e, "message too short")
+            afi: int = _get16(b, p)
+            p += 4
+            if afi == 1:
+                if n - p < 4:
+                    return ExtOne(e, "message too short")
+                e.addr = _slice(b, p, p + 4)
+                p += 4
+            elif afi == 2:
+                if n - p < 16:
+                    return ExtOne(e, "message too short")
+                e.addr = _slice(b, p, p + 16)
+                p += 16
+            attrs = attrs & (~IFI_ADDR)
+        elif (attrs & IFI_NAME) != 0:
+            if 4 > n - p or n - p < b[p]:
+                return ExtOne(e, "message too short")
+            l: int = b[p]
+            if (l % 4) != 0 or 4 > l or l > 64:
+                return ExtOne(e, "invalid extension")
+            nm: list[int] = _slice(b, p + 1, p + l)
+            if len(nm) > 63:
+                nm = _slice(nm, 0, 63)
+            e.if_name = _trim_nul(nm)
+            p += l
+            attrs = attrs & (~IFI_NAME)
+        elif (attrs & IFI_MTU) != 0:
+            if n - p < 4:
+                return ExtOne(e, "message too short")
+            e.if_mtu = _get32(b, p)
+            p += 4
+            attrs = attrs & (~IFI_MTU)
+    if e.has_if and len(e.if_name) > 0 and e.has_addr and len(e.addr) == 16 and not _v4_mapped(e.addr):
+        e.zone = e.if_name
+    return ExtOne(e, "")
+
+def _v4_mapped(a: list[int]) -> bool:
+    """True for ::ffff:a.b.c.d (Go's net.IP.To4 accepts it)."""
+    if len(a) != 16:
+        return False
+    i: int = 0
+    while i < 10:
+        if a[i] != 0:
+            return False
+        i += 1
+    return a[10] == 255 and a[11] == 255
+
+def _parse_ident(b: list[int]) -> ExtOne:
+    e: Ext = Ext(EXT_IDENT)
+    e.cls = b[2]
+    e.sub = b[3]
+    if e.sub == IDENT_BY_NAME:
+        e.ident_name = _trim_nul(_slice(b, 4, len(b)))
+    elif e.sub == IDENT_BY_INDEX:
+        if len(b) - 4 < 4:
+            return ExtOne(e, "invalid extension")
+        e.ident_index = _get32(b, 4)
+    elif e.sub == IDENT_BY_ADDRESS:
+        if len(b) - 4 < 4:
+            return ExtOne(e, "invalid extension")
+        e.afi = _get16(b, 4)
+        l: int = b[6]
+        if len(b) - 8 < l:
+            return ExtOne(e, "invalid extension")
+        e.ident_addr = _slice(b, 8, 8 + l)
+    return ExtOne(e, "")
+
+def parse_extensions(extended_echo: bool, b: list[int], at: int, l: int) -> ExtParse:
+    """Find and parse the extension structure in b[at:] (the message body after its first 4
+    bytes) where the original datagram field announces `l` bytes of data. Go's
+    parseExtensions: a structure is looked for after `l` bytes (at least 128), then at 128."""
+    n: int = len(b) - at
+    none: list[Ext] = []
+    if extended_echo:
+        if n < 8 or not valid_ext_header(b, at):
+            return ExtParse(none, -1, "no extension")
+        l = 0
+    else:
+        if 128 > l or l + 8 > n:
+            l = 128
+        if l + 8 > n:
+            return ExtParse(none, -1, "no extension")
+        if not valid_ext_header(b, at + l):
+            if l == 128:
+                return ExtParse(none, -1, "no extension")
+            l = 128
+            if not valid_ext_header(b, at + l):
+                return ExtParse(none, -1, "no extension")
+    exts: list[Ext] = []
+    p: int = at + l + 4
+    while len(b) - p >= 4:
+        ol: int = _get16(b, p)
+        if 4 > ol or ol > len(b) - p:
+            break
+        obj: list[int] = _slice(b, p, p + ol)
+        cls: int = b[p + 2]
+        if cls == 1:
+            exts.append(_parse_mpls(obj))
+        elif cls == 2:
+            r: ExtOne = _parse_ifi(obj)
+            if r.err != "":
+                return ExtParse(none, -1, r.err)
+            exts.append(r.ext)
+        elif cls == 3:
+            r2: ExtOne = _parse_ident(obj)
+            if r2.err != "":
+                return ExtParse(none, -1, r2.err)
+            exts.append(r2.ext)
+        else:
+            exts.append(raw_ext(obj))
+        p += ol
+    return ExtParse(exts, l, "")

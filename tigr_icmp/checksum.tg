@@ -1,0 +1,86 @@
+# tigr_icmp/checksum.tg - the Internet checksum (RFC 1071) and the ICMPv6 pseudo header
+# (RFC 8200 section 8.1). Bytes are `list[int]` with values 0..255; nothing here touches a socket.
+
+def checksum(b: list[int], off: int, n: int) -> int:
+    """The 16 bit Internet checksum of b[off:off+n] as it is written into a header (big endian
+    bytes high, low). An odd length is padded with a zero byte. Equal to the checksum Go's
+    x/net/icmp and Rust's pnet_packet compute."""
+    s: int = 0
+    i: int = off
+    end: int = off + n
+    while i + 1 < end:
+        s += (b[i] << 8) | b[i + 1]
+        i += 2
+    if i < end:
+        s += b[i] << 8
+    while (s >> 16) != 0:
+        s = (s & 65535) + (s >> 16)
+    return (~s) & 65535
+
+def ipv6_pseudo_header(src: list[int], dst: list[int]) -> list[int]:
+    """The 40 byte pseudo header prefix of an ICMPv6 checksum for 16 byte addresses `src` and
+    `dst`: source, destination, a length field that marshal() fills in, three zero bytes and the
+    next header 58 (Go `icmp.IPv6PseudoHeader`). Empty when an address is not 16 bytes long."""
+    out: list[int] = []
+    if len(src) != 16 or len(dst) != 16:
+        return out
+    i: int = 0
+    while i < 16:
+        out.append(src[i])
+        i += 1
+    i = 0
+    while i < 16:
+        out.append(dst[i])
+        i += 1
+    out.append(0)
+    out.append(0)
+    out.append(0)
+    out.append(0)
+    out.append(0)
+    out.append(0)
+    out.append(0)
+    out.append(58)
+    return out
+
+def checksum6(src: list[int], dst: list[int], msg: list[int]) -> int:
+    """The ICMPv6 checksum of a whole message (its checksum field must hold 0) between two
+    16 byte addresses."""
+    psh: list[int] = ipv6_pseudo_header(src, dst)
+    n: int = len(msg)
+    psh[32] = (n >> 24) & 255
+    psh[33] = (n >> 16) & 255
+    psh[34] = (n >> 8) & 255
+    psh[35] = n & 255
+    s: int = 0
+    i: int = 0
+    while i + 1 < 40:
+        s += (psh[i] << 8) | psh[i + 1]
+        i += 2
+    j: int = 0
+    while j + 1 < n:
+        s += (msg[j] << 8) | msg[j + 1]
+        j += 2
+    if j < n:
+        s += msg[j] << 8
+    while (s >> 16) != 0:
+        s = (s & 65535) + (s >> 16)
+    return (~s) & 65535
+
+def verify4(msg: list[int], off: int, n: int) -> bool:
+    """True when an ICMPv4 message b[off:off+n] carries a correct checksum (the sum over the
+    whole message, checksum included, is all ones)."""
+    return checksum(msg, off, n) == 0
+
+def verify6(src: list[int], dst: list[int], msg: list[int]) -> bool:
+    """True when an ICMPv6 message has a correct checksum for the pseudo header of src and dst."""
+    if len(msg) < 4:
+        return False
+    copy: list[int] = []
+    i: int = 0
+    while i < len(msg):
+        copy.append(msg[i])
+        i += 1
+    got: int = (copy[2] << 8) | copy[3]
+    copy[2] = 0
+    copy[3] = 0
+    return checksum6(src, dst, copy) == got

@@ -1,0 +1,157 @@
+# ping and traceroute over real raw and datagram ICMP sockets, inside Linux network namespaces:
+# tests/run_netns.ps1 builds this for linux-x64 and runs it as root in WSL Debian. Topology
+# (nothing leaves the machine):
+#
+#   tn-a [a0 10.51.1.1/24, fd51:1::1/64] -- [r0 10.51.1.2, fd51:1::2] tn-r [r1 10.51.2.2, fd51:2::2] -- [b0 10.51.2.1/24, fd51:2::1] tn-b
+#
+# tn-r forwards and has its ICMP error rate limits switched off (the kernel limits Destination Unreachable and Time Exceeded to a few per second per peer, which would make probes of a traceroute vanish); its link r1 has MTU 1280; tn-a has default routes via tn-r; tn-r has no default route.
+from testkit import check, check_eq, check_str, finish
+import tigr_net
+from tigr_net import IpAddr, SockOpts, parse_ip, err_name
+from tigr_icmp.net import ping, ping_ip, ping_with, traceroute_ip, traceroute_with, open_icmp, IcmpSocket, PingResult, TraceResult, MODE_RAW, MODE_DGRAM, MODE_AUTO, format_addr, format_rtt
+from tigr_icmp.engine import Engine, Event, Out, Hop, EV_REPLY, EV_TTL_EXCEEDED, EV_UNREACHABLE, EV_TOO_BIG, EV_TIMEOUT, EV_NONE
+
+def ip(s: str) -> IpAddr:
+    return parse_ip(s)
+
+# The kernel allows a router only a few Destination Unreachable errors per second to one peer, so
+# the test that provokes them most comes first and asks for very few.
+tu: TraceResult = traceroute_ip(ip("10.99.9.9"), 8, 1, 800, 32)
+check(tu.reached, "unreachable ends a trace")
+check_eq(tu.unreachable_code, 0, "network unreachable")
+check_eq(len(tu.hops), 1, "at hop 1: the router looks up the route before it looks at the TTL")
+check_eq(tu.hops[0].kinds[0], EV_UNREACHABLE, "hop 1 is the unreachable answer")
+check_str(format_addr(tu.hops[0].addrs[0]), "10.51.1.2", "from the router")
+
+# ------------------------------------------------------------ ping over a raw socket ---
+r1: PingResult = ping_ip(ip("10.51.1.2"), 3, 100, 1000, 56, 0)
+check_eq(r1.err, 0, "ping the router " + err_name(r1.err))
+check_eq(r1.stats.sent, 3, "three sent")
+check_eq(r1.stats.received, 3, "three received")
+check_eq(r1.stats.loss_percent(), 0, "no loss")
+check(r1.stats.min_us() > 0 and r1.stats.max_us() < 1000000, "plausible round trips")
+if r1.raw:
+    check_eq(r1.replies[0].ip_ttl, 64, "router answers with TTL 64")
+
+r2: PingResult = ping_ip(ip("10.51.2.1"), 3, 100, 1000, 100, 0)
+check_eq(r2.stats.received, 3, "ping across the router")
+if r2.raw:
+    check_eq(r2.replies[0].ip_ttl, 63, "the reply crossed one router (TTL 63)")
+
+# --------------------------------------------------------------- IPv6 ping ---
+r6: PingResult = ping_ip(ip("fd51:2::1"), 3, 100, 1500, 56, 0)
+check_eq(r6.err, 0, "ping6 across the router " + err_name(r6.err))
+check_eq(r6.stats.received, 3, "ping6 received")
+
+# ------------------------------------------------ unreachable and silent targets ---
+ru: PingResult = ping_ip(ip("10.99.9.8"), 1, 100, 1500, 56, 0)
+if ru.raw:
+    check_eq(len(ru.others), 1, "the router answers net unreachable")
+    check_eq(ru.others[0].kind, EV_UNREACHABLE, "destination unreachable event")
+    check_eq(ru.others[0].code, 0, "network unreachable code")
+    check_str(format_addr(ru.others[0].from_addr), "10.51.1.2", "from the router")
+    check_eq(ru.stats.received, 0, "no echo replies")
+else:
+    check_eq(ru.stats.received, 0, "unreachable gets no reply (datagram socket)")
+rs: PingResult = ping_ip(ip("10.51.2.77"), 2, 100, 600, 56, 0)
+check_eq(rs.stats.received, 0, "an unused address on the far side gets no reply")
+check_eq(rs.stats.loss_percent(), 100, "100 percent loss")
+
+# -------------------------------------------------------- ICMPv6 packet too big ---
+rb: IcmpSocket = open_icmp(6, MODE_RAW, SockOpts())
+check_eq(rb.err, 0, "raw ICMPv6 socket " + err_name(rb.err))
+big: Out = rb.engine.request(ip("fd51:2::1").as16(), 0, 1500, tigr_net.now_us(), 5, 1400)
+check(rb.send(big) > 0, "oversized echo request sent")
+got: Event = rb.receive(1500)
+if got.kind == EV_NONE:
+    got = rb.receive(1500)
+check_eq(got.kind, EV_TOO_BIG, "packet too big from the router")
+check_eq(got.value, 1280, "path MTU of the far link")
+check_eq(got.token, 5, "its probe")
+rb.close()
+
+# ------------------------------------------------------------ traceroute v4 ---
+t4: TraceResult = traceroute_ip(ip("10.51.2.1"), 8, 2, 800, 32)
+check_eq(t4.err, 0, "traceroute " + err_name(t4.err))
+check(t4.reached, "target reached")
+check_eq(len(t4.hops), 2, "two hops")
+check_str(format_addr(t4.hops[0].addrs[0]), "10.51.1.2", "hop 1 is the router")
+check_eq(t4.hops[0].kinds[0], EV_TTL_EXCEEDED, "hop 1 sends time exceeded")
+check_eq(t4.hops[0].kinds[1], EV_TTL_EXCEEDED, "for both probes")
+check_str(format_addr(t4.hops[1].addrs[0]), "10.51.2.1", "hop 2 is the target")
+check_eq(t4.hops[1].kinds[0], EV_REPLY, "which answers")
+check(t4.hops[0].rtts_us[0] > 0, "hop 1 round trip")
+
+t6: TraceResult = traceroute_ip(ip("fd51:2::1"), 8, 1, 800, 32)
+check(t6.reached and len(t6.hops) == 2, "ICMPv6 traceroute reaches the target in two hops")
+check_str(format_addr(t6.hops[0].addrs[0]), "fd51:1::2", "ICMPv6 hop 1")
+check_str(format_addr(t6.hops[1].addrs[0]), "fd51:2::1", "ICMPv6 hop 2")
+
+ts: TraceResult = traceroute_ip(ip("10.51.2.77"), 3, 1, 300, 32)
+check(not ts.reached, "a silent target is not reached")
+check_eq(len(ts.hops), 3, "max hops")
+check_eq(ts.hops[2].kinds[0], EV_TIMEOUT, "silent hop")
+
+# ----------------------------------------------- one socket, many targets at once ---
+sk: IcmpSocket = open_icmp(4, MODE_RAW, SockOpts())
+check_eq(sk.err, 0, "raw socket for the mux test")
+now: int = tigr_net.now_us()
+targets: list[str] = ["10.51.1.2", "10.51.2.1", "10.51.1.2", "10.51.2.1"]
+k: int = 0
+while k < len(targets):
+    sk.send(sk.engine.request(ip(targets[k]).octets(), 0, 1500, now, 100 + k, 24))
+    k += 1
+seen: list[int] = [0, 0, 0, 0]
+n: int = 0
+guard: int = 0
+while n < 4 and guard < 40:
+    ev: Event = sk.receive(1500)
+    guard += 1
+    if ev.kind == EV_REPLY:
+        seen[ev.token - 100] = seen[ev.token - 100] + 1
+        check_str(format_addr(ev.from_addr), targets[ev.token - 100], "reply token " + str(ev.token) + " comes from its own target")
+        n += 1
+check_eq(n, 4, "four replies on one socket")
+check_eq(seen[0] + seen[1] + seen[2] + seen[3], 4, "each token once")
+check_eq(seen[0], 1, "token 100")
+check_eq(seen[3], 1, "token 103")
+sk.close()
+
+# ------------------------------------------- unprivileged datagram socket (root here) ---
+dg: IcmpSocket = open_icmp(4, MODE_DGRAM, SockOpts())
+check_eq(dg.err, 0, "datagram ICMP socket " + err_name(dg.err))
+rd: PingResult = ping_with(dg, ip("10.51.2.1"), 3, 100, 1000, 56, 0)
+check_eq(rd.stats.received, 3, "ping through a datagram socket")
+check(not rd.raw, "reported as not raw")
+dg.close()
+dg6: IcmpSocket = open_icmp(6, MODE_DGRAM, SockOpts())
+rd6: PingResult = ping_with(dg6, ip("fd51:2::1"), 2, 100, 1000, 56, 0)
+check_eq(rd6.stats.received, 2, "ping6 through a datagram socket " + err_name(rd6.err))
+dg6.close()
+# traceroute over a datagram socket sees the destination only
+dtr: IcmpSocket = open_icmp(4, MODE_DGRAM, SockOpts())
+tdg: TraceResult = traceroute_with(dtr, ip("10.51.2.1"), 4, 1, 300, 32)
+check(tdg.reached, "datagram traceroute reaches the target")
+check_eq(tdg.hops[0].kinds[0], EV_TIMEOUT, "but sees no router (hop 1 silent)")
+dtr.close()
+
+# ------------------------------------------------- binding to an interface ---
+o: SockOpts = SockOpts()
+o.device = "a0"
+bd: IcmpSocket = open_icmp(4, MODE_RAW, o)
+check_eq(bd.err, 0, "raw socket bound to a0")
+rbd: PingResult = ping_with(bd, ip("10.51.1.2"), 2, 100, 1000, 56, 0)
+check_eq(rbd.stats.received, 2, "ping through the bound socket")
+bd.close()
+o2: SockOpts = SockOpts()
+o2.device = "lo"
+bl: IcmpSocket = open_icmp(4, MODE_RAW, o2)
+rbl: PingResult = ping_with(bl, ip("10.51.1.2"), 1, 100, 300, 56, 0)
+check_eq(rbl.stats.received, 0, "a socket bound to lo cannot reach the router")
+bl.close()
+
+# a name resolves through the system resolver (localhost only: nothing leaves the machine)
+rl: PingResult = ping("localhost", 1, 100, 1000, 56, 0)
+check_eq(rl.stats.received, 1, "ping a host name (localhost)")
+
+finish("test_netns")

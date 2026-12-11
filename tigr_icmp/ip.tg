@@ -1,0 +1,118 @@
+# tigr_icmp/ip.tg - the little of IPv4 and IPv6 headers an ICMP program needs: the length of the
+# header a raw IPv4 socket delivers in front of every message, and the "original datagram" an
+# ICMP error quotes (RFC 792, RFC 4443). Bytes are `list[int]` with values 0..255.
+
+def ipv4_header_len(b: list[int], off: int) -> int:
+    """The header length in bytes of an IPv4 packet starting at b[off], or -1 when b[off:] does
+    not start with a plausible IPv4 header."""
+    if len(b) - off < 20:
+        return -1
+    if (b[off] >> 4) != 4:
+        return -1
+    ihl: int = (b[off] & 15) * 4
+    if ihl < 20 or ihl > len(b) - off:
+        return -1
+    return ihl
+
+class Quoted:
+    """The IP header and transport start found in the original-datagram field of an ICMP error.
+    `ok` is false when the field is too short or not IP. `proto` is the transport protocol
+    (1 or 58 for an ICMP echo we sent), `off` the offset of the transport header in the data,
+    `src` and `dst` are octets (4 or 16)."""
+    ok: bool
+    fam: int
+    proto: int
+    off: int
+    src: list[int]
+    dst: list[int]
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.fam = 0
+        self.proto = 0
+        self.off = 0
+        self.src = []
+        self.dst = []
+
+def _slice(b: list[int], start: int, end: int) -> list[int]:
+    out: list[int] = []
+    i: int = start
+    while i < end:
+        out.append(b[i])
+        i += 1
+    return out
+
+def parse_quoted(data: list[int]) -> Quoted:
+    """Read the IPv4 or IPv6 header an ICMP error quotes. IPv6 extension headers (hop by hop,
+    routing, destination options, authentication, fragment) are skipped."""
+    q: Quoted = Quoted()
+    if len(data) < 1:
+        return q
+    v: int = data[0] >> 4
+    if v == 4:
+        ihl: int = ipv4_header_len(data, 0)
+        if ihl < 0:
+            return q
+        q.fam = 4
+        q.proto = data[9]
+        q.src = _slice(data, 12, 16)
+        q.dst = _slice(data, 16, 20)
+        q.off = ihl
+        q.ok = True
+        return q
+    if v == 6:
+        if len(data) < 40:
+            return q
+        q.fam = 6
+        q.src = _slice(data, 8, 24)
+        q.dst = _slice(data, 24, 40)
+        nh: int = data[6]
+        off: int = 40
+        hops: int = 0
+        while (nh == 0 or nh == 43 or nh == 60 or nh == 51 or nh == 44) and hops < 8:
+            if len(data) < off + 8:
+                return q
+            nxt: int = data[off]
+            if nh == 44:
+                off += 8
+            elif nh == 51:
+                off += (data[off + 1] + 2) * 4
+            else:
+                off += (data[off + 1] + 1) * 8
+            nh = nxt
+            hops += 1
+        q.proto = nh
+        q.off = off
+        q.ok = True
+        return q
+    return q
+
+def same_addr(a: list[int], b: list[int]) -> bool:
+    """Octet lists equal; an IPv4-mapped IPv6 address equals its IPv4 form."""
+    if len(a) == len(b):
+        i: int = 0
+        while i < len(a):
+            if a[i] != b[i]:
+                return False
+            i += 1
+        return True
+    if len(a) == 16 and len(b) == 4:
+        return _mapped_equals(a, b)
+    if len(a) == 4 and len(b) == 16:
+        return _mapped_equals(b, a)
+    return False
+
+def _mapped_equals(v6: list[int], v4: list[int]) -> bool:
+    i: int = 0
+    while i < 10:
+        if v6[i] != 0:
+            return False
+        i += 1
+    if v6[10] != 255 or v6[11] != 255:
+        return False
+    j: int = 0
+    while j < 4:
+        if v6[12 + j] != v4[j]:
+            return False
+        j += 1
+    return True
