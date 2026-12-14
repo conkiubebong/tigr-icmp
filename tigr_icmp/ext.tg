@@ -1,7 +1,7 @@
 # tigr_icmp/ext.tg - ICMP multi-part extensions: the structure of RFC 4884, MPLS label stacks
 # (RFC 4950), interface information (RFC 5837) and interface identification of extended echo
 # (RFC 8335). A port of golang.org/x/net/icmp extension.go, mpls.go, interface.go (BSD-3-Clause,
-# see LICENSE-UPSTREAM). Bytes are `list[int]` with values 0..255.
+# see icmp/LICENSE-UPSTREAM). Bytes are `list[int]` with values 0..255.
 
 EXT_RAW: int = 0
 EXT_MPLS: int = 1

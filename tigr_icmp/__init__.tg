@@ -1,5 +1,5 @@
 # tigr_icmp - ICMPv4 and ICMPv6 message codec (a port of golang.org/x/net/icmp), the Internet
-# checksum, and (in tigr_icmp.engine, tigr_icmp.net) ping and traceroute. See README.md.
+# checksum, and (in tigr_icmp.engine, tigr_icmp.net) ping and traceroute. See icmp/docs/README.md.
 from tigr_icmp.checksum import checksum, checksum6, ipv6_pseudo_header, verify4, verify6
 from tigr_icmp.ext import MplsLabel, Ext, EXT_RAW, EXT_MPLS, EXT_IFI, EXT_IDENT, IFI_MTU, IFI_NAME, IFI_ADDR, IFI_INDEX, IDENT_BY_NAME, IDENT_BY_INDEX, IDENT_BY_ADDRESS, mpls_ext, raw_ext
 from tigr_icmp.message import PROTO_ICMP4, PROTO_ICMP6, ICMP4_ECHO_REPLY, ICMP4_DEST_UNREACH, ICMP4_ECHO, ICMP4_TIME_EXCEEDED, ICMP4_PARAM_PROBLEM, ICMP6_DEST_UNREACH, ICMP6_PACKET_TOO_BIG, ICMP6_TIME_EXCEEDED, ICMP6_PARAM_PROBLEM, ICMP6_ECHO_REQUEST, ICMP6_ECHO_REPLY, BODY_NIL, BODY_ECHO, BODY_DEST_UNREACH, BODY_TIME_EXCEEDED, BODY_PARAM_PROBLEM, BODY_PACKET_TOO_BIG, BODY_EXT_ECHO_REQUEST, BODY_EXT_ECHO_REPLY, BODY_RAW, Message, Marshaled, Parsed, echo_request, echo_reply, marshal, parse_message, body_len

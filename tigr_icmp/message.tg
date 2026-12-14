@@ -2,7 +2,7 @@
 # body of golang.org/x/net/icmp (echo, destination unreachable, time exceeded, parameter problem,
 # packet too big, extended echo request and reply of RFC 8335, opaque bodies) with the multi-part
 # extensions of RFC 4884. A port of x/net/icmp message.go, echo.go, dstunreach.go,
-# timeexceeded.go, paramprob.go, packettoobig.go, multipart.go (BSD-3-Clause, LICENSE-UPSTREAM).
+# timeexceeded.go, paramprob.go, packettoobig.go, multipart.go (BSD-3-Clause, icmp/LICENSE-UPSTREAM).
 #
 # Sans-IO: bytes in, bytes out, no socket, no clock. Bytes are `list[int]` with values 0..255.
 # Errors are strings with the text of Go's errors ("message too short", "invalid extension",
