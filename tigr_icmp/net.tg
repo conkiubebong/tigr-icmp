@@ -1,7 +1,7 @@
-# tigr_icmp/net.tg - ping and traceroute over tigr-net sockets: the I/O adapter of the sans-IO
+# tigr_icmp/net.tg - ping and traceroute over tigr_net sockets: the I/O adapter of the sans-IO
 # engine in tigr_icmp.engine. Native builds only (sockets do not work under `daomai run`); on
 # Linux put the one-line `tigr_net_sys.tg` that selects the Linux layer next to the program (see
-# tigr-net's README).
+# tigr_net's README).
 #
 #     from tigr_icmp.net import ping, traceroute, open_icmp, MODE_AUTO
 #     r = ping("127.0.0.1", 4, 1000, 2000, 56, 0)
@@ -208,7 +208,7 @@ def ping_ip(ip: IpAddr, count: int, interval_ms: int, timeout_ms: int, payload_l
 
 def ping(host: str, count: int, interval_ms: int, timeout_ms: int, payload_len: int, ttl: int) -> PingResult:
     """ping_ip of a host name or address text; the first address is used. A resolver error is
-    returned in `err` (ping the addresses of tigr-dns yourself with ping_ip)."""
+    returned in `err` (ping the addresses of tigr_dns yourself with ping_ip)."""
     rs: Resolved = tigr_net.resolve(host)
     if rs.err < 0 or len(rs.ips) == 0:
         r: PingResult = PingResult()

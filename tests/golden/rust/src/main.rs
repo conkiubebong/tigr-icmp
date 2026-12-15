@@ -1,4 +1,4 @@
-// Second oracle for tigr-icmp: Rust pnet_packet 0.35 (MIT OR Apache-2.0).
+// Second oracle for tigr_icmp: Rust pnet_packet 0.35 (MIT OR Apache-2.0).
 // Prints rows for tests/vectors/pnet.tsv:
 //   E4  <id> <seq> <payload-hex>            full ICMPv4 echo request built by pnet (checksum included)
 //   R4  <id> <seq> <payload-hex>            echo reply

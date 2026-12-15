@@ -1,5 +1,5 @@
 # The sans-IO ping / traceroute engine against scripted messages: no socket, no clock.
-#   daomai run --path . --path <tigr-net> tests/test_engine.tg
+#   daomai run --path . --path <tigr_net> tests/test_engine.tg
 from testkit import check, check_eq, check_str, finish
 from tigr_icmp import Message, Ext, echo_request, echo_reply, marshal, parse_message, ipv6_pseudo_header
 from tigr_icmp import PROTO_ICMP4, PROTO_ICMP6, ICMP4_DEST_UNREACH, ICMP4_TIME_EXCEEDED, ICMP6_DEST_UNREACH, ICMP6_PACKET_TOO_BIG, ICMP6_TIME_EXCEEDED, BODY_TIME_EXCEEDED, BODY_DEST_UNREACH, BODY_PACKET_TOO_BIG

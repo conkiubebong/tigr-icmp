@@ -1,4 +1,4 @@
-// Golden vectors for tigr-icmp from golang.org/x/net/icmp (BSD-3-Clause, v0.65.0).
+// Golden vectors for tigr_icmp from golang.org/x/net/icmp (BSD-3-Clause, v0.65.0).
 //
 // Every row is   proto <TAB> input-hex <TAB> summary <TAB> remarshal
 //

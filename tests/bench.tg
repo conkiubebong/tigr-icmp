@@ -1,7 +1,7 @@
 # Throughput of the codec: marshal + parse of echo messages, parse of a time-exceeded error with
 # extensions, the checksum alone. Native build:
-#   daomai build tests\bench.tg --path . --path <tigr-net> -o bench.exe      (Windows)
-#   daomai build tests\bench.tg --target=linux --path tests\select_linux --path . --path <tigr-net> -o bench   (Linux)
+#   daomai build tests\bench.tg --path . --path <tigr_net> -o bench.exe      (Windows)
+#   daomai build tests\bench.tg --target=linux --path tests\select_linux --path . --path <tigr_net> -o bench   (Linux)
 import tigr_net
 from tigr_icmp import Message, Parsed, Marshaled, echo_request, marshal, parse_message, checksum, mpls_ext, MplsLabel, Ext, ipv6_pseudo_header
 from tigr_icmp import PROTO_ICMP4, PROTO_ICMP6, BODY_TIME_EXCEEDED

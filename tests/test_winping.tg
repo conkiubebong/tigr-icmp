@@ -1,6 +1,6 @@
 # Unprivileged ping and traceroute on Windows through IcmpSendEcho / Icmp6SendEcho2, to the
 # loopback addresses only (nothing leaves the machine).
-#   daomai build tests\test_winping.tg --path . --path <tigr-net> -o test_winping.exe
+#   daomai build tests\test_winping.tg --path . --path <tigr_net> -o test_winping.exe
 from testkit import check, check_eq, check_str, finish
 import tigr_net
 from tigr_net import parse_ip

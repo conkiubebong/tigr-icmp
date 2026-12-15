@@ -1,7 +1,7 @@
-# icmp - the main import of tigr-icmp: the portable, sans-IO part (checksum, ICMPv4 / ICMPv6
+# icmp - the main import of tigr_icmp: the portable, sans-IO part (checksum, ICMPv4 / ICMPv6
 # message codec, extensions, IP header helpers, ping and traceroute engine). It does no I/O and
 # needs no other module. The socket adapter (tigr_icmp.net) and the Windows adapter
-# (tigr_icmp.winping) need tigr-net and are imported by their own names. See docs/README.md.
+# (tigr_icmp.winping) need tigr_net and are imported by their own names. See docs/README.md.
 from tigr_icmp.checksum import checksum, checksum6, ipv6_pseudo_header, verify4, verify6
 from tigr_icmp.ext import MplsLabel, Ext, EXT_RAW, EXT_MPLS, EXT_IFI, EXT_IDENT, IFI_MTU, IFI_NAME, IFI_ADDR, IFI_INDEX, IDENT_BY_NAME, IDENT_BY_INDEX, IDENT_BY_ADDRESS, mpls_ext, raw_ext
 from tigr_icmp.message import PROTO_ICMP4, PROTO_ICMP6, ICMP4_ECHO_REPLY, ICMP4_DEST_UNREACH, ICMP4_SOURCE_QUENCH, ICMP4_REDIRECT, ICMP4_ECHO, ICMP4_ROUTER_ADVERT, ICMP4_ROUTER_SOLICIT, ICMP4_TIME_EXCEEDED, ICMP4_PARAM_PROBLEM, ICMP4_TIMESTAMP, ICMP4_TIMESTAMP_REPLY, ICMP4_EXT_ECHO, ICMP4_EXT_ECHO_REPLY

@@ -8,7 +8,7 @@
 # of targets over one shared raw socket. `Tracer` builds the hop by hop traceroute on top.
 #
 # No socket, no clock: time is a parameter in microseconds (`now_us`), bytes are `list[int]`.
-# tigr_icmp.net drives these over tigr-net sockets.
+# tigr_icmp.net drives these over tigr_net sockets.
 
 from tigr_icmp.message import Message, Parsed, PROTO_ICMP4, PROTO_ICMP6, ICMP4_ECHO, ICMP6_ECHO_REQUEST, BODY_ECHO, BODY_TIME_EXCEEDED, BODY_DEST_UNREACH, BODY_PACKET_TOO_BIG, BODY_PARAM_PROBLEM, echo_request, marshal, parse_message
 from tigr_icmp.ip import Quoted, parse_quoted, same_addr
