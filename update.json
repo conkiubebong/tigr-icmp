@@ -1,11 +1,22 @@
 {
   "name": "tigr_icmp",
   "description": "ICMPv4 and ICMPv6 echo and error message codec, checksum, ping and traceroute helpers",
-  "latest": "",
-  "versions": {},
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_icmp/releases/download/v0.1.0/tigr_icmp-v0.1.0.zip",
+      "sha256": "e4b2bc64e596bd66e45ab34c809d6edcc6a057bab9d4d6babd95f2d5106559f9",
+      "date": "2026-12-15",
+      "dependencies": {
+        "tigr_net": "v0.3.0"
+      }
+    }
+  },
   "imports": [
     "icmp",
     "tigr_icmp"
   ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
