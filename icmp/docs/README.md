@@ -1,4 +1,4 @@
-# tigr-icmp documentation
+# tigr_icmp documentation
 
 ICMPv4 and ICMPv6 for Tigr: a message codec, the Internet checksum, a ping and traceroute engine,
 and two adapters that do the I/O.

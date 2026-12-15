@@ -1,10 +1,10 @@
 # Sockets
 
-`tigr_icmp.net` runs the [engine](engine.md) over `tigr-net` sockets. It needs a native build.
+`tigr_icmp.net` runs the [engine](engine.md) over `tigr_net` sockets. It needs a native build.
 
 ## Linux: choose the system layer
 
-`tigr-net` defaults to Windows. For Linux, put a file named `tigr_net_sys.tg` next to your program
+`tigr_net` defaults to Windows. For Linux, put a file named `tigr_net_sys.tg` next to your program
 with this line, then build with `--target=linux`:
 
 ```
@@ -35,7 +35,7 @@ Windows has no unprivileged ICMP socket: without administrator rights use
 and use the first address. The calls block until done. `format_addr(octets)` gives the text of an
 address (`""` for none) and `format_rtt(us)` gives `"1.234 ms"` (`"*"` for -1).
 
-Check `err` first: it is 0, or a negative `tigr-net` error (`err_name(err)` names it).
+Check `err` first: it is 0, or a negative `tigr_net` error (`err_name(err)` names it).
 
 ```tigr
 from tigr_net import err_name
@@ -61,7 +61,7 @@ main()
 ## Many targets on one socket
 
 `open_icmp(fam, mode, opts)` returns an `IcmpSocket` for IPv4 (`fam` 4) or IPv6 (6). `opts` is a
-`tigr-net` `SockOpts`, for example to bind a `device`. Probes are told apart by address, identifier
+`tigr_net` `SockOpts`, for example to bind a `device`. Probes are told apart by address, identifier
 and sequence, so one socket serves any number of targets.
 
 | Member | Meaning |

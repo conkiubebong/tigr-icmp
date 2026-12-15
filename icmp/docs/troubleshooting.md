@@ -5,7 +5,7 @@
 | Where | Value | Meaning |
 |---|---|---|
 | `marshal`, `parse_message` | `err` string | `""` is success; else `message too short`, `invalid protocol`, `invalid extension`, `invalid body` |
-| `ping`, `traceroute`, `open_icmp`, `send` | negative `int` | a `tigr-net` error; `err_name(err)` names it |
+| `ping`, `traceroute`, `open_icmp`, `send` | negative `int` | a `tigr_net` error; `err_name(err)` names it |
 
 ## Common cases
 

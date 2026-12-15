@@ -5,7 +5,7 @@
 | Path | Contents |
 |---|---|
 | `tigr_icmp/checksum.tg`, `ext.tg`, `message.tg`, `ip.tg`, `engine.tg` | portable, no imports outside the module |
-| `tigr_icmp/net.tg`, `winping.tg` | adapters over `tigr-net` |
+| `tigr_icmp/net.tg`, `winping.tg` | adapters over `tigr_net` |
 | `tigr_icmp/__init__.tg` | the `tigr_icmp` import |
 | `icmp/__init__.tg` | the `icmp` import: re-exports the portable part |
 | `tests/` | tests, benchmark, golden vector generators |
@@ -34,7 +34,7 @@ See also the [module map](../MODULE_MAP.md).
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-NoLinux] [-NetPath DIR]
 ```
 
-The script installs `tigr-net` into a temporary folder (or uses `-NetPath`) and runs:
+The script uses the `tigr_net` checkout beside this repository (or `-NetPath`) and runs:
 
 | Test | Checks | Where |
 |---|---|---|

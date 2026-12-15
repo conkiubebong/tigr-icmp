@@ -1,18 +1,18 @@
-# tigr-icmp
+# tigr_icmp
 
 ICMPv4 and ICMPv6 for Tigr: a sans-IO message codec (a port of Go `golang.org/x/net/icmp`), the
-Internet checksum, a ping and traceroute engine, and adapters that run it over `tigr-net` raw and
+Internet checksum, a ping and traceroute engine, and adapters that run it over `tigr_net` raw and
 datagram sockets or over the unprivileged Windows `IcmpSendEcho` API. Tested on Windows x64 and
 Linux x64 ([which part where](icmp/docs/platforms.md)).
 
 ## Install
 
 ```sh
-daomai install tigr-net
-daomai install tigr-icmp
+daomai install tigr_net
+daomai install tigr_icmp
 ```
 
-`tigr-net` is needed by the adapters only. If the second command finds no release, see
+`tigr_net` is needed by the adapters only. If the second command finds no release, see
 [Getting started](icmp/docs/getting-started.md).
 
 ## Quick start

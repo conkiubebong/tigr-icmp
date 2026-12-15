@@ -1,8 +1,8 @@
-# tigr-icmp module map
+# tigr_icmp module map
 
-Import names: `icmp` (`icmp/__init__.tg`, re-exports the portable part), `tigr_icmp` (checksum, messages, extensions), `tigr_icmp.engine`, `tigr_icmp.ip`, `tigr_icmp.net` (tigr-net adapter),
+Import names: `icmp` (`icmp/__init__.tg`, re-exports the portable part), `tigr_icmp` (checksum, messages, extensions), `tigr_icmp.engine`, `tigr_icmp.ip`, `tigr_icmp.net` (tigr_net adapter),
 `tigr_icmp.winping` (Windows iphlpapi adapter).
-Dependencies: `tigr-net` v0.2.1 for `tigr_icmp.net` and `tigr_icmp.winping` only (the codec and engine import nothing).
+Dependencies: `tigr_net` v0.2.1 for `tigr_icmp.net` and `tigr_icmp.winping` only (the codec and engine import nothing).
 
 | Capability | Public API | Source |
 | --- | --- | --- |

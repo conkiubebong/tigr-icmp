@@ -1,9 +1,10 @@
 {
-  "name": "tigr-icmp",
+  "name": "tigr_icmp",
   "description": "ICMPv4 and ICMPv6 echo and error message codec, checksum, ping and traceroute helpers",
   "latest": "",
   "versions": {},
   "imports": [
+    "icmp",
     "tigr_icmp"
   ],
   "verified_targets": []

@@ -1,6 +1,6 @@
-# Runs every test of tigr-icmp from a clean checkout.
+# Runs every test of tigr_icmp from a clean checkout.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-NoLinux] [-NetPath DIR]
-# tigr-net is installed from the module registry into a temporary folder unless -NetPath points at a checkout.
+# tigr_net comes from the sibling checkout unless -NetPath points elsewhere.
 #  1. tests/test_codec.tg    the message codec against Go x/net/icmp and Rust pnet_packet vectors (daomai run)
 #  2. tests/test_engine.tg   the sans-IO ping and traceroute engine against scripted messages (daomai run)
 #  3. tests/test_winping.tg  unprivileged ping and traceroute through iphlpapi, loopback only (native build, Windows)
@@ -14,11 +14,7 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr-icmp-tests-' + [Guid]::NewGui
 New-Item -ItemType Directory -Force $tmp | Out-Null
 Set-Location $root
 $fail = 0
-if ($NetPath -eq '') {
-    New-Item -ItemType Directory -Force "$tmp\inst" | Out-Null
-    Push-Location "$tmp\inst"; & $Daomai install tigr-net; Pop-Location
-    $NetPath = "$tmp\inst\modules\tigr-net"
-}
+if ($NetPath -eq '') { $NetPath = Join-Path (Split-Path -Parent $root) 'tigr_net' }
 Write-Host '== test_codec (daomai run)'
 & $Daomai run --path $root --path $NetPath tests/test_codec.tg; if ($LASTEXITCODE -ne 0) { $fail++ }
 Write-Host '== test_engine (daomai run)'

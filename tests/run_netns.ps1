@@ -1,7 +1,7 @@
 # Runs tests/test_netns.tg (ping and traceroute over real raw and datagram ICMP sockets) inside
 # three Linux network namespaces in WSL Debian, as root. Nothing leaves the machine.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_netns.ps1 [-Daomai PATH] [-Distro Debian] [-NetPath DIR]
-# -NetPath is a folder holding tigr-net 0.2.1 or newer (a checkout, or modules\tigr-net after daomai install tigr-net).
+# -NetPath is a folder holding tigr_net 0.2.1 or newer (a checkout, or modules\tigr_net after daomai install tigr_net).
 param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }), [string]$Distro = 'Debian', [string]$NetPath = '')
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot

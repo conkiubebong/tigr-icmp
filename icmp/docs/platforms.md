@@ -9,7 +9,7 @@
 | `tigr_icmp.net` | not tested | native build, as root in network namespaces |
 
 The `verified_targets` list in `update.json` is filled by a release. macOS and Android are not built
-and untested (`tigr-net` has no layer for them).
+and untested (`tigr_net` has no layer for them).
 
 ## Not tested
 
@@ -20,7 +20,7 @@ and untested (`tigr-net` has no layer for them).
 ## Limits
 
 - IPv6 raw sockets deliver no IP header, so the hop limit of an ICMPv6 reply is not reported (-1).
-  Datagram sockets report none either. Reading it needs `recvmsg`, which `tigr-net` does not expose.
+  Datagram sockets report none either. Reading it needs `recvmsg`, which `tigr_net` does not expose.
 - A traceroute over a datagram socket cannot see routers: the kernel delivers their errors through
   the error queue, not as data.
 - Routers rate limit ICMP errors (Linux: `icmp_ratelimit`), so with several probes per hop only

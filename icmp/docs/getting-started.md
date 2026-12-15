@@ -3,14 +3,14 @@
 ## Install
 
 ```sh
-daomai install tigr-net
-daomai install tigr-icmp
+daomai install tigr_net
+daomai install tigr_icmp
 ```
 
-`tigr-net` (v0.2.1) is needed by the two adapters only. The codec and the engine import nothing
+`tigr_net` (v0.2.1) is needed by the two adapters only. The codec and the engine import nothing
 outside this module.
 
-If `daomai install tigr-icmp` answers `update.json has no valid latest release asset`, no release is
+If `daomai install tigr_icmp` answers `update.json has no valid latest release asset`, no release is
 published yet: clone the repository and add `--path <clone>` to `daomai run` or `daomai build`.
 
 ## Pick an import
@@ -21,8 +21,8 @@ published yet: clone the repository and add `--path <clone>` to `daomai run` or 
 | `tigr_icmp.engine` | [engine](engine.md), traceroute state machine, statistics | nothing | `daomai run`, native builds |
 | `tigr_icmp.ip` | `ipv4_header_len`, `parse_quoted`, `Quoted`, `same_addr` | nothing | `daomai run`, native builds |
 | `icmp` | all of the three rows above (not in the v0.1.0 tag; comes with the next release) | nothing | `daomai run`, native builds |
-| `tigr_icmp.net` | [sockets](sockets.md) | `tigr-net` | native builds |
-| `tigr_icmp.winping` | [Windows ICMP helper API](windows.md) | `tigr-net` | native Windows builds |
+| `tigr_icmp.net` | [sockets](sockets.md) | `tigr_net` | native builds |
+| `tigr_icmp.winping` | [Windows ICMP helper API](windows.md) | `tigr_net` | native Windows builds |
 
 `tigr_icmp` itself does not re-export the engine or the IP helpers: import those from
 `tigr_icmp.engine` and `tigr_icmp.ip`, or use `icmp`.
